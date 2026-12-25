@@ -1,0 +1,234 @@
+diff --git a/pkg/http/reactor_tests.blood b/pkg/http/reactor_tests.blood
+index 99bba70..e8a97a0 100644
+--- a/pkg/http/reactor_tests.blood
++++ b/pkg/http/reactor_tests.blood
+@@ -1281,6 +1281,42 @@ test "a drain answers the request in flight at once and refuses the connection s
+     }
+ }
+ 
++test "a drain answers the first request of a new connection and releases a silent one" {
++    provide { std.sys.Poll.Test } {
++        let t = mem_net(4, 1 << 20)
++        let app = Greet { hits: 0 }
++        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
++        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 1000)?
++        t.peers[3].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
++        turn(mut r, mut t, mut app, [103], std.sys.ReadySet.of(.Readable), 1100)?
++        assert app.hits == 1
++        // The first request of peer 0 has arrived but is not read yet. Peer 3 has had an answer.
++        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
++        r.begin_drain(mut t, 1200, 5000)
++        assert t.peers[3].closed && r.open == 3
++        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1200)?
++        assert app.hits == 2 && t.peers[0].shut
++        assert t.peers[0].got.contains("200 OK") && t.peers[0].got.contains("Connection: close\r\n")
++
++        // A first request that has begun gets the whole drain.
++        t.peers[1].inbox = "GET / HTTP/1.1\r\n"
++        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 1500)?
++        r.wait_until(1500, Option.None)?
++        assert std.sys.test_poll_last_timeout(r.poll) == .Some(500_000_000)
++        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 1999)?
++        assert !t.peers[2].closed
++        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 2000)?
++        assert t.peers[2].closed && t.peers[2].got == "" && !t.peers[1].closed
++        t.peers[1].inbox = "Host: x\r\n\r\n"
++        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 4000)?
++        assert app.hits == 3 && t.peers[1].got.contains("Connection: close\r\n")
++
++        t.peers[1].gone = true
++        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable).with(.Hangup), 4100)?
++        assert r.is_drained()
++    }
++}
++
+ test "a drain finishes a half-written answer and closes once its peer reads it all" {
+     provide { std.sys.Poll.Test } {
+         let t = mem_net(1, 10)
+diff --git a/pkg/http/server/reactor.blood b/pkg/http/server/reactor.blood
+index b7806b2..f9c8730 100644
+--- a/pkg/http/server/reactor.blood
++++ b/pkg/http/server/reactor.blood
+@@ -720,7 +720,8 @@ pub fn Reactor.wait_capped(mut r: Reactor, now_ms: u64, max_wait_ms: u64) needs
+ 
+ /// Starts a drain from `now_ms` that is over `drain_ms` later: the listener stops being watched,
+ /// each idle keep-alive connection is released at once and each writing one is told to close once
+-/// its answers are out. Asking twice keeps the deadline of the first ask.
++/// its answers are out. A new connection has one second from its accept to send its first request.
++/// Asking twice keeps the deadline of the first ask.
+ pub fn Reactor.begin_drain<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64, drain_ms: u64) needs { std.sys.Poll } {
+     provide { NoSocketTransport } { begin_drain_core(mut r, mut t, now_ms, drain_ms) }
+ }
+@@ -759,7 +760,7 @@ priv fn begin_drain_core<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64, dr
+                     if drain_ms == 0 {
+                         release(mut r, mut t, s)
+                     }
+-                } else if drain_ms == 0 || (tls_empty && (is_idle_keepalive(r.slots[s].conn) || r.slots[s].conn.phase() is Phase.Upgraded)) {
++                } else if drain_ms == 0 || (tls_empty && drain_is_idle(mut r, s, now_ms)) {
+                     release(mut r, mut t, s)
+                 } else {
+                     r.slots[s].conn.close_after_write()
+@@ -802,12 +803,36 @@ pub fn Reactor.unwatch_signal_fd(mut r: Reactor, fd: std.os.BorrowedFd) needs {
+     std.sys.Poll.deregister_fd(mut r.poll, fd) ?? ()
+ }
+ 
++/// How long a drain leaves a new connection to send its first request, counted from its accept.
++priv const FIRST_REQUEST_MS: u64 = 1000;
++
+ /// Whether `c` waits for a request with nothing buffered: a keep-alive connection that answered
+-/// everything and holds no partial request, so a drain can release it at once.
++/// everything and holds no partial request, so a drain can release it at once, unless it is new
++/// ([[first_request_until]]).
+ priv fn is_idle_keepalive(c: Conn) -> bool {
+     c.phase() is Phase.Reading { until_ms: _ } && c.rx.len() == c.at
+ }
+ 
++/// Until when a drain waits for the first request of `c`; `None` once a byte of it has arrived. A
++/// client sends it as soon as the connection is open, and takes a close before any answer for a
++/// failure, not for the normal end of a keep-alive connection.
++priv fn first_request_until(c: Conn, cfg: Config) -> Option<u64> {
++    if c.req_state.count != 0 || !is_idle_keepalive(c) { return .None }
++    // Until its first byte a connection keeps the deadline it opened with, which tells its age.
++    let .Some(until) = c.phase().deadline() else { return .None }
++    .Some(sat_add_ms(std.u64.saturating_sub(until, cfg.idle_ms), std.num.min(cfg.idle_ms, FIRST_REQUEST_MS)))
++}
++
++/// Whether a drain has nothing to wait for on `slot`. While a first request may still come, its
++/// timer is set to look again.
++priv fn drain_is_idle(mut r: Reactor, slot: u64, now_ms: u64) -> bool {
++    if first_request_until(r.slots[slot].conn, r.cfg) is .Some(at) && now_ms < at {
++        r.timers.set(slot, min_opt_u64(r.timers.due_of(slot), .Some(at)))
++        return false
++    }
++    is_idle_keepalive(r.slots[slot].conn) || r.slots[slot].conn.phase() is Phase.Upgraded
++}
++
+ /// The one dispatch loop under [[Reactor.dispatch_with]] and
+ /// [[Reactor.dispatch_stream]]: accept on the listener, service ready connections (rejecting
+ /// stale generational tokens, calling `on_bytes` with the slot's [[ConnId]] and whether a drain
+@@ -960,7 +985,7 @@ priv fn finish_turn<T: Transport>(mut r: Reactor, mut t: T, now: Now) needs { st
+                         if expired {
+                             release(mut r, mut t, s)
+                         }
+-                    } else if expired || (!SocketTransportOps.interest(fd, std.sys.Interest.empty()).contains(.Writable) && (is_idle_keepalive(r.slots[s].conn) || r.slots[s].conn.phase() is Phase.Upgraded)) {
++                    } else if expired || (!SocketTransportOps.interest(fd, std.sys.Interest.empty()).contains(.Writable) && drain_is_idle(mut r, s, now.ms)) {
+                         release(mut r, mut t, s)
+                     }
+                 }
+diff --git a/pkg/http/server/uring_reactor.blood b/pkg/http/server/uring_reactor.blood
+index 5fbc0d3..6daf122 100644
+--- a/pkg/http/server/uring_reactor.blood
++++ b/pkg/http/server/uring_reactor.blood
+@@ -604,7 +604,8 @@ priv fn ur_queue_drain(mut slot: UrSlot, mut list: Vec<u64>, idx: u64) {
+ priv fn ur_sync_timer(mut st: UringState, idx: u64) {
+     if idx >= std.sys.TIMER_SLOTS { return }
+     let due: Option<u64> = if st.slots[idx].fd >= 0 && !st.slots[idx].closing {
+-        st.slots[idx].conn.phase().deadline()
++        let first: Option<u64> = if st.phase is .Draining { first_request_until(st.slots[idx].conn, st.cfg) } else { .None }
++        min_opt_u64(st.slots[idx].conn.phase().deadline(), first)
+     } else {
+         Option.None
+     }
+@@ -694,7 +695,8 @@ priv fn ur_after_phase_change(mut ring: std.sys.Uring, mut st: UringState, idx:
+         ur_begin_close(mut ring, mut st, idx)
+         return
+     }
+-    if st.phase is ReactorPhase.Draining && is_idle_keepalive(st.slots[idx].conn) {
++    // A connection still due its first request is left to its timer (`ur_expire_timers_and_drain`).
++    if st.phase is ReactorPhase.Draining && is_idle_keepalive(st.slots[idx].conn) && first_request_until(st.slots[idx].conn, st.cfg) is .None {
+         ur_begin_close(mut ring, mut st, idx)
+         return
+     }
+@@ -989,12 +991,14 @@ priv fn ur_begin_drain(mut ring: std.sys.Uring, mut st: UringState, now_ms: u64,
+     }
+     for s in 0..st.slots.len() {
+         if st.slots[s].fd < 0 || st.slots[s].closing { continue }
+-        if drain_ms == 0u64 || is_idle_keepalive(st.slots[s].conn)
++        let waits: bool = first_request_until(st.slots[s].conn, st.cfg) is .Some(at) && now_ms < at
++        if drain_ms == 0u64 || (is_idle_keepalive(st.slots[s].conn) && !waits)
+             || st.slots[s].conn.phase() is Phase.Closed
+             || st.slots[s].conn.phase() is Phase.Upgraded {
+             ur_begin_close(mut ring, mut st, s)
+         } else {
+             st.slots[s].conn.close_after_write()
++            ur_sync_timer(mut st, s)
+         }
+     }
+     if drain_ms == 0u64 || st.open == 0u64 {
+@@ -1005,6 +1009,10 @@ priv fn ur_begin_drain(mut ring: std.sys.Uring, mut st: UringState, now_ms: u64,
+ priv fn ur_expire_timers_and_drain(mut ring: std.sys.Uring, mut st: UringState, cur: Now) needs { std.sys.Net } {
+     while st.timers.pop_due(cur.ms) is .Some(slot) {
+         if slot >= st.slots.len() || st.slots[slot].fd < 0 || st.slots[slot].closing { continue }
++        if st.phase is .Draining && first_request_until(st.slots[slot].conn, st.cfg) is .Some(at) && cur.ms >= at {
++            ur_begin_close(mut ring, mut st, slot)
++            continue
++        }
+         let before: Phase = st.slots[slot].conn.phase()
+         tick(mut st.slots[slot].conn, st.cfg, cur)
+         ur_after_phase_change(mut ring, mut st, slot, before)
+diff --git a/pkg/http/uring_reactor_tests.blood b/pkg/http/uring_reactor_tests.blood
+index af26fc5..0d003ef 100644
+--- a/pkg/http/uring_reactor_tests.blood
++++ b/pkg/http/uring_reactor_tests.blood
+@@ -908,6 +908,61 @@ priv layer UrFailOpenPoll(spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>): s
+     fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+ }
+ 
++test "uring: a drain answers the first request of a new connection and releases a silent one" {
++    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
++        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0), std.sys.ListenOptions { backlog: 16 })?
++        defer { std.sys.Net.close(move listener) ?? () }
++        if !ur_probe_available(listener) { return }
++        let port = std.sys.Net.local_port(listener)?
++        let stop = std.sync.Atomic.new<bool>(false)
++        let answered = std.sync.Atomic.new<bool>(false)
++        let started = std.sys.Clock.now()
++        let err: Option<std.sys.IoError> = try {
++            scope {
++                let client: std.tasks.Task<(), std.sys.IoError> = fork {
++                    defer std.sync.Atomic.store(stop, true, .Release)
++                    let silent = ur_test_connect(port)?
++                    defer { std.sys.Net.close(move silent) ?? () }
++                    let late = ur_test_connect(port)?
++                    defer { std.sys.Net.close(move late) ?? () }
++                    // The server accepts both, then drains, and only then does the request arrive.
++                    std.sys.Clock.sleep(std.time.millis(100))
++                    std.sync.Atomic.store(stop, true, .Release)
++                    std.sys.Clock.sleep(std.time.millis(100))
++                    std.sys.Net.send(late, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
++                    let got = std.bytes.Bytes.new()
++                    let whole = ur_test_read_to_eof(late, mut got, read_deadline(std.sys.Clock.now(), 5_000))?
++                    let text = std.bytes.to_str(got.view_of()) ?? ""
++                    std.sync.Atomic.store(answered, whole && text.contains("Connection: close\r\n") && text.ends_with("world"), .Release)
++                    // Keeps the silent connection open until the server lets go of it.
++                    let nothing = std.bytes.Bytes.new()
++                    let _ = ur_test_read_to_eof(silent, mut nothing, read_deadline(std.sys.Clock.now(), 5_000))?
++                }
++                let served: Option<std.sys.IoError> = provide { UrTestApp } {
++                    let router = ur_compile_test_router()
++                    try {
++                        let out = try_serve_router_uring(listener, router, ServeOptions { tick_ms: .Some(5), drain_ms: 10_000 }, |_ms: u64| -> TickAction {
++                            if std.sync.Atomic.load(stop, .Acquire) { .Stop } else { .Continue }
++                        })?
++                        assert out == UringRunOutcome.Stopped
++                        Option.None
++                    } catch { e => Option.Some(e) }
++                }
++                let joined = std.tasks.Task.join<(), std.sys.IoError>(move client)
++                if served is .Some(e) { fail e }
++                if joined is .Err(e) { fail e }
++            }
++            Option.None
++        } catch { e => Option.Some(e) }
++        let _ = std.sync.Atomic.into_inner<bool>(move stop)
++        let ok = std.sync.Atomic.into_inner<bool>(move answered)
++        if err is .Some(e) { fail e }
++        assert ok
++        // The silent connection ends after a second, not at the end of the ten-second drain.
++        assert std.sys.Clock.now() - started < 5_000_000_000
++    }
++}
++
+ test "uring: serve_on keeps mock Poll, virtual Net, and Poll.open failures on Poll without double-opening" {
+     // 1. Net.Live + Poll.Test stays on Poll and reuses the probed Poller (1 open, 1 close).
+     provide { std.sys.Net.Live, std.sys.Clock.Live, UrTestApp } {
