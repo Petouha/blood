@@ -78,7 +78,7 @@ index b4eda27..a6ae6d1 100644
                  let s = fe.frame.regs[src.to_u64()]
                  emit_cast(mut e.out, fe, kind, body_scalar(m, src_ty), CastOperands { sty, dty, s, d: raw })
 diff --git a/compiler/llvm/llvm_simd_tests.blood b/compiler/llvm/llvm_simd_tests.blood
-index 3ee16dc..a0ba4cd 100644
+index 3ee16dc..396d90b 100644
 --- a/compiler/llvm/llvm_simd_tests.blood
 +++ b/compiler/llvm/llvm_simd_tests.blood
 @@ -2162,6 +2162,110 @@ test "SIMD fma lowers via llvm.fma on wasm32 and wasi, links zero-import, and pr
@@ -169,8 +169,8 @@ index 3ee16dc..a0ba4cd 100644
 +        }
 +        let dir = std.os.temp_dir("/tmp", "blood-wasm-half")?
 +        defer { let _ = (try std.os.remove_all(dir)).ok() }
-+        shard_test_write("$dir/shard.ll", emit_fn_shard(units, ShardConfig { target: triple })?)?
-+        shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: triple, arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library })?)?
++        shard_test_write("$dir/shard.ll", emit_fn_shard(units, ShardConfig { target: triple.clone() })?)?
++        shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library })?)?
 +        shard_test_write("$dir/judge.cjs", "const e = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[2]))).exports
 +// 2048 + 1 is a tie and rounds to 2048, twice. In f32 precision the sum is 2050.
 +const sum = [0x6800, 0x3c00, 0x3c00]
@@ -179,7 +179,7 @@ index 3ee16dc..a0ba4cd 100644
 +        for (c, l) in toolchains {
 +            for opt in ["-O0", "-O3"] {
 +                for stem in ["rt", "shard"] {
-+                    let _ = simd_run_checked(c, ["--target=$triple", "-x", "ir", "-msimd128", "-Wno-override-module", opt, "-c", "$dir/$stem.ll", "-o", "$dir/$stem.o"], "clang $stem")?
++                    let _ = simd_run_checked(c, ["--target=$triple", "-x", "ir", "-msimd128", "-Wno-override-module", opt.clone(), "-c", "$dir/$stem.ll", "-o", "$dir/$stem.o"], "clang $stem")?
 +                }
 +                let _ = simd_run_checked(l, ["--no-entry", "--gc-sections", "$dir/rt.o", "$dir/shard.o", "-o", "$dir/half.wasm"], "wasm-ld")?
 +                let got = simd_run_checked(js, ["$dir/judge.cjs", "$dir/half.wasm"], "f16 judge")?
