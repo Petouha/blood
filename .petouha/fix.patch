@@ -1,0 +1,100 @@
+diff --git a/compiler/llvm/body/ops.blood b/compiler/llvm/body/ops.blood
+index f67c1e4..8b7f8f5 100644
+--- a/compiler/llvm/body/ops.blood
++++ b/compiler/llvm/body/ops.blood
+@@ -395,30 +395,37 @@ priv fn emit_scalar_fadd(mut out: str, mut fe: FnEmitter, sc: BirScalar, l: str,
+     }
+ }
+ 
+-/// Emit one `<W x half>` arithmetic op on wasm32 as a vector `float` op (avoiding lane-by-lane
+-/// `fpext` `BUILD_VECTOR` lowering) and round each lane back via [[emit_wasm_f16_trunc]].
+-priv fn emit_wasm_f16_vec_binop(mut out: str, mut fe: FnEmitter, op: BirBinOp, width: u32, lv: str, rv: str) -> str {
+-    let inst = simple_binary(op, .Float)
++/// Round each lane of `sv`, a `<W x float>` or `<W x double>`, to `half` via [[emit_wasm_f16_trunc]].
++priv fn emit_wasm_f16_vec_trunc(mut out: str, mut fe: FnEmitter, src_w: WasmF16Src, width: u32, sv: str) -> str {
+     let n = fresh_tmp(mut fe)
+     let vt = lane_ty_text("<", ">", "half", width)
+-    let vtf = lane_ty_text("<", ">", "float", width)
+-    emit_ir3(mut out, fe, "  %f16vl_~n = fpext ~0 ~1 to ~2\n", n, vt, lv, vtf)
+-    emit_ir3(mut out, fe, "  %f16vr_~n = fpext ~0 ~1 to ~2\n", n, vt, rv, vtf)
+-    emit_ir2(mut out, fe, "  %f16vs_~n = ~0 ~1 %f16vl_~n, %f16vr_~n\n", n, inst, vtf)
+-    let sv = "%f16vs_$n"
++    let vtw = lane_ty_text("<", ">", match src_w { .F32 => "float", .F64 => "double" }, width)
+     let prev = "poison"
+     for k in 0..width.to_u64() {
+         let ev = "%f16ve_${n}_$k"
+         let hv = "%f16vh_${n}_$k"
+         let vv = "%f16vo_${n}_$k"
+-        emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", k, ev, vtf, sv)
+-        emit_wasm_f16_trunc(mut out, mut fe, .F32, ev, hv)
++        emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", k, ev, vtw, sv)
++        emit_wasm_f16_trunc(mut out, mut fe, src_w, ev, hv)
+         emit_ir4(mut out, fe, "  ~0 = insertelement ~1 ~2, half ~3, i32 ~n\n", k, vv, vt, prev, hv)
+         prev = vv
+     }
+     prev
+ }
+ 
++/// Emit one `<W x half>` arithmetic op on wasm32 as a vector `float` op (avoiding lane-by-lane
++/// `fpext` `BUILD_VECTOR` lowering) and round each lane back via [[emit_wasm_f16_vec_trunc]].
++priv fn emit_wasm_f16_vec_binop(mut out: str, mut fe: FnEmitter, op: BirBinOp, width: u32, lv: str, rv: str) -> str {
++    let inst = simple_binary(op, .Float)
++    let n = fresh_tmp(mut fe)
++    let vt = lane_ty_text("<", ">", "half", width)
++    let vtf = lane_ty_text("<", ">", "float", width)
++    emit_ir3(mut out, fe, "  %f16vl_~n = fpext ~0 ~1 to ~2\n", n, vt, lv, vtf)
++    emit_ir3(mut out, fe, "  %f16vr_~n = fpext ~0 ~1 to ~2\n", n, vt, rv, vtf)
++    emit_ir2(mut out, fe, "  %f16vs_~n = ~0 ~1 %f16vl_~n, %f16vr_~n\n", n, inst, vtf)
++    emit_wasm_f16_vec_trunc(mut out, mut fe, .F32, width, "%f16vs_$n")
++}
++
+ /// Canonicalize scalar NaN values in `raw` to the canonical quiet NaN (`0x7e00` / `0x7fc0_0000` /
+ /// `0x7ff8_0000_0000_0000`) and write the selected result into the caller's `dst` SSA name (using
+ /// `%fnan_c_<n>` and `%fnan_u_<n>` temporaries). Non-NaN inputs (including `-0.0`) pass through
+diff --git a/compiler/llvm/llvm_simd_tests.blood b/compiler/llvm/llvm_simd_tests.blood
+index 85f373f..58b3199 100644
+--- a/compiler/llvm/llvm_simd_tests.blood
++++ b/compiler/llvm/llvm_simd_tests.blood
+@@ -2160,7 +2160,7 @@ test "SIMD fma lowers via llvm.fma on wasm32 and wasi, links zero-import, and pr
+                     assert ir.contains(" to $vtd\n")
+                     assert ir.contains("fmul $vtd ")
+                     assert ir.contains("fadd $vtd ")
+-                    assert ir.contains("fptrunc $vtd ")
++                    assert ir.contains("call i32 @__truncdfhf2(double ") && !ir.contains("fptrunc")
+                     assert ir.contains(" to $vt\n")
+                     assert !ir.contains("call $vt @llvm.fma.v${w}f16(")
+                 } else {
+diff --git a/compiler/llvm/simd/lane_ops.blood b/compiler/llvm/simd/lane_ops.blood
+index edd03f8..7191879 100644
+--- a/compiler/llvm/simd/lane_ops.blood
++++ b/compiler/llvm/simd/lane_ops.blood
+@@ -178,7 +178,7 @@ priv fn emit_lane_fma(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Opti
+     let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
+     let cv = load_lane_value(mut out, mut fe, ctx.c.f, args[2], ctx.vt, ctx.al)
+     let is_wasm = ctx.c.target is .Wasm32Unknown || ctx.c.target is .Wasm32Wasi
+-    if is_wasm && ctx.parts.scalar is .F16 {
++    let raw: str = if is_wasm && ctx.parts.scalar is .F16 {
+         // Widen f16 -> f32 -> f64 (lossless) and round once via f64 -> f16 (__truncdfhf2):
+         // LLVM 21 promotes @llvm.fma.vNf16 through f32, which double-rounds (e.g.
+         // 0x3c01 * 0x3e00 + 0x8001 -> 0x3e02 instead of 0x3e01); LLVM 23 already lowers
+@@ -198,15 +198,18 @@ priv fn emit_lane_fma(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Opti
+         emit_ir3(mut out, fe, "  %lfma_cd_~n = fpext ~0 ~1 to ~2\n", n, vtf, cf, vtd)
+         emit_ir1(mut out, fe, "  %lfma_pd_~n = fmul ~0 %lfma_ad_~n, %lfma_bd_~n\n", n, vtd)
+         emit_ir1(mut out, fe, "  %lfma_sd_~n = fadd ~0 %lfma_pd_~n, %lfma_cd_~n\n", n, vtd)
+-        emit_ir2(mut out, fe, "  %lfma_~n = fptrunc ~0 %lfma_sd_~n to ~1\n", n, vtd, ctx.vt)
++        // Not `fptrunc`: with a constant factor 1.0 or addend -0.0 one of the two operations folds away, and
++        // InstCombine shrinks the other one to an unrounded `fadd half` or `fmul half`.
++        emit_wasm_f16_vec_trunc(mut out, mut fe, .F64, ctx.parts.width, "%lfma_sd_$n")
+     } else {
+         // Emit @llvm.fma on every other target/type (including wasm32 f32/f64):
+         // llvm_wasm_rt supplies exact fma/fmaf for both freestanding and WASI links.
+         let suf = "v${ctx.w}${scalar_spelling(ctx.parts.scalar)}"
+         emit_ir3(mut out, fe, "  %lfma_~n = call ~0 @llvm.fma.~1(~0 ~2", n, ctx.vt, suf, av)
+         emit_ir3(mut out, fe, ", ~0 ~1, ~0 ~2)\n", n, ctx.vt, bv, cv)
++        "%lfma_$n"
+     }
+-    let res = if fe.monotonic_contracts && ctx.parts.float { emit_canon_nan_vec(mut out, mut fe, ctx.parts.scalar, ctx.parts.width, "%lfma_$n") } else { "%lfma_$n" }
++    let res = if fe.monotonic_contracts && ctx.parts.float { emit_canon_nan_vec(mut out, mut fe, ctx.parts.scalar, ctx.parts.width, raw) } else { raw }
+     bind_lane_vec(mut out, fe, d, ctx.vt, res, ctx.al)
+ }
+ 
