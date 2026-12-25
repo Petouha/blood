@@ -1,0 +1,165 @@
+diff --git a/pkg/git/diff.blood b/pkg/git/diff.blood
+index 050d1d7..579b6db 100644
+--- a/pkg/git/diff.blood
++++ b/pkg/git/diff.blood
+@@ -855,6 +855,17 @@ priv fn hash_worktree_entry(
+     }
+ }
+ 
++/// Whether the file at `abs_path` may differ from its blob although Git calls it unchanged: `pkg/git`
++/// applies neither the filters of `.gitattributes` nor `core.autocrlf`.
++priv fn may_be_converted(abs_path: str, ix: git.index.Index) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
++    if ix.find(b".gitattributes") is .Some(_) { return true }
++    for i in 0..ix.len() {
++        if ix.entry(i) is .Some(e) && std.bytes.ends_with(e.path(ix), b"/.gitattributes") { return true }
++    }
++    let bytes = std.sys.Fs.read(abs_path)?
++    std.bytes.find(bytes.view_of(), 0, bytes.len(), b"\r\n") < bytes.len()
++}
++
+ /// Deleted diff for an index entry whose worktree path cannot be present.
+ priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff> {
+     let .Some(e) = ix.entry(idx) else { return .None }
+@@ -959,7 +970,13 @@ pub fn git.internal.check_worktree_entry_at(
+     } else {
+         false
+     }
+-    if stat_match { return .None }
++    // A replacement can keep size and mtime, and one made in the same clock tick even the ctime, but not
++    // all three and the inode. Git for Windows stores the creation time and no inode.
++    let same_file: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
++        || (st.changed.ns / 1_000_000_000i64 == e.ctime_s.to_i64()
++            && st.changed.ns % 1_000_000_000i64 == e.ctime_ns.to_i64()
++            && (st.inode & 0xffff_ffff) == e.ino.to_u64())
++    if stat_match && same_file { return .None }
+ 
+     // Hash actual content to be 100% certain (eliminates false positives on touch / racy writes)
+     let woid = hash_worktree_entry(abs_path, st, ix.object)?
+@@ -967,6 +984,7 @@ pub fn git.internal.check_worktree_entry_at(
+     if old_oid is .Some(expected) {
+         if woid == expected && wt_mode == old_mode { return .None }
+     }
++    if stat_match && is_file && may_be_converted(abs_path, ix)? { return .None }
+     .Some(FileDiff {
+         path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+         old_mode, new_mode: wt_mode, old_oid, new_oid: .Some(woid),
+diff --git a/pkg/git/git_tests.blood b/pkg/git/git_tests.blood
+index c51c928..60236fd 100644
+--- a/pkg/git/git_tests.blood
++++ b/pkg/git/git_tests.blood
+@@ -2397,6 +2397,74 @@ priv fn sole_status(entries: Vec<git.status.Entry>) -> str needs { std.test.Asse
+     "${entries[0].xy()} ${entries[0].path}"
+ }
+ 
++test "git.status sees a same-size replacement that keeps the mtime, even in the same clock tick" {
++    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
++        let tmp = std.r#test.TempDir.with_prefix("blood-git-replaced")?
++        defer std.r#test.TempDir.close_quiet(move tmp)
++        let dir = std.path.join(tmp.path(), "repo")
++        std.sys.Fs.make_dir_all(dir)?
++        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
++        write_rel(dir, "f.txt", "aaaa\n")?
++        // An mtime older than the index keeps the entry out of the racy-git path.
++        let file = std.path.join(dir, "f.txt")
++        let old = std.sys.FileTime.At(std.time.Timestamp { ns: 1_700_000_000_000_000_000 })
++        std.sys.Fs.set_times(file, .Omit, old)?
++        let _ = git_ok(dir, ["add", "f.txt"])?
++        let _ = git_ok_dated(dir, ["commit", "-q", "-m", "base"], "1700020000 +0000")?
++        let before = std.sys.Fs.lstat(file)?
++
++        write_rel(dir, "new", "bbbb\n")?
++        std.sys.Fs.rename(std.path.join(dir, "new"), file)?
++        std.sys.Fs.set_times(file, .Omit, old)?
++        let after = std.sys.Fs.lstat(file)?
++        assert after.modified == before.modified && after.len == before.len && after.inode != before.inode
++        assert sole_status(git.status.status(open(dir)?, git.status.Options.default())?) == " M f.txt"
++
++        // Give the entry the new ctime, as when both files were written in one tick: the inode is left.
++        let index = std.path.join(dir, ".git/index")
++        let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(index)?)
++        bytes.put_u32_le(12, (after.changed.ns / 1_000_000_000).to_u32().swap_bytes())
++        bytes.put_u32_le(16, (after.changed.ns % 1_000_000_000).to_u32().swap_bytes())
++        bytes.truncate(bytes.len() - 20)
++        let sum = std.crypto.sha1(bytes.view_of())
++        bytes.push_bytes(sum[0..20])
++        std.sys.Fs.write(index, std.bytes.Bytes.into_vec(move bytes))?
++        assert sole_status(git.status.status(open(dir)?, git.status.Options.default())?) == " M f.txt"
++    }
++}
++
++test "git.status keeps trusting size and mtime for a file that Git converts" {
++    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
++        let tmp = std.r#test.TempDir.with_prefix("blood-git-converted")?
++        defer std.r#test.TempDir.close_quiet(move tmp)
++        for name in ["autocrlf", "filter"] {
++            let dir = std.path.join(tmp.path(), name)
++            std.sys.Fs.make_dir_all(dir)?
++            let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
++            if name == "autocrlf" {
++                let _ = git_ok(dir, ["config", "core.autocrlf", "true"])?
++                write_rel(dir, "f.txt", "one\r\ntwo\r\n")?
++            } else {
++                let _ = git_ok(dir, ["config", "filter.up.clean", "tr a-z A-Z"])?
++                write_rel(dir, ".gitattributes", "*.txt filter=up\n")?
++                write_rel(dir, "f.txt", "lower\n")?
++            }
++            let file = std.path.join(dir, "f.txt")
++            let old = std.sys.FileTime.At(std.time.Timestamp { ns: 1_700_000_000_000_000_000 })
++            std.sys.Fs.set_times(file, .Omit, old)?
++            let _ = git_ok(dir, ["add", "-A"])?
++            let _ = git_ok_dated(dir, ["commit", "-q", "-m", "base"], "1700020000 +0000")?
++            // The same bytes and mtime in a new inode, as in a copied repository.
++            let bytes = std.sys.Fs.read(file)?
++            std.sys.Fs.remove(file)?
++            std.sys.Fs.write(file, bytes)?
++            std.sys.Fs.set_times(file, .Omit, old)?
++            assert git_ok(dir, ["--no-optional-locks", "status", "--porcelain"])?.stdout.len() == 0
++            assert status_is_clean(git.status.status(open(dir)?, git.status.Options.default())?)
++        }
++    }
++}
++
+ test "tracked executable file: status and diff respect core.filemode and host default" {
+     provide { std.sys.SystemEnv, std.sys.SystemFs } {
+         let tmp = std.r#test.TempDir.with_prefix("blood-git-filemode")?
+diff --git a/pkg/git/index/format.blood b/pkg/git/index/format.blood
+index c4431c6..5026d79 100644
+--- a/pkg/git/index/format.blood
++++ b/pkg/git/index/format.blood
+@@ -107,6 +107,10 @@ pub struct Entry {
+     priv path_off: u32
+     priv path_len: u32
+     pub mode: u32
++    pub ctime_s: u32
++    pub ctime_ns: u32
++    /// The low 32 bits of the inode number, as Git stores them.
++    pub ino: u32
+     pub mtime_s: u32
+     pub size: u32
+     pub flags: u16
+diff --git a/pkg/git/index/index_tests.blood b/pkg/git/index/index_tests.blood
+index 27d467a..f9720f8 100644
+--- a/pkg/git/index/index_tests.blood
++++ b/pkg/git/index/index_tests.blood
+@@ -186,7 +186,7 @@ priv fn entry_at(ix: Index, i: u64) -> Entry needs { std.test.Asserts } {
+         .Some(e) => e,
+         .None => {
+             assert false
+-            Entry { path_off: 0, path_len: 0, mode: 0, mtime_s: 0, size: 0, flags: 0, extended: 0, stage: 0 }
++            Entry { path_off: 0, path_len: 0, mode: 0, ctime_s: 0, ctime_ns: 0, ino: 0, mtime_s: 0, size: 0, flags: 0, extended: 0, stage: 0 }
+         },
+     }
+ }
+diff --git a/pkg/git/index/parse.blood b/pkg/git/index/parse.blood
+index 6ad8d0b..64e8138 100644
+--- a/pkg/git/index/parse.blood
++++ b/pkg/git/index/parse.blood
+@@ -223,7 +223,7 @@ priv fn read_flags(bytes: [u8], hdr: [u8], es: u64, limit: u64, version: u32) ->
+ 
+ @inline(always)
+ priv fn make_entry(hdr: [u8], off: u64, plen: u64, mode: u32, flags: u16, ext: u16, stage: u8) -> Entry {
+-    Entry { path_off: off.to_u32(), path_len: plen.to_u32(), mode: mode, mtime_s: std.bytes.load_u32_be(hdr, 8u64), size: std.bytes.load_u32_be(hdr, 36u64), flags: flags, extended: ext, stage: stage }
++    Entry { path_off: off.to_u32(), path_len: plen.to_u32(), mode: mode, ctime_s: std.bytes.load_u32_be(hdr, 0u64), ctime_ns: std.bytes.load_u32_be(hdr, 4u64), ino: std.bytes.load_u32_be(hdr, 20u64), mtime_s: std.bytes.load_u32_be(hdr, 8u64), size: std.bytes.load_u32_be(hdr, 36u64), flags: flags, extended: ext, stage: stage }
+ }
+ 
+ /// Checks `valid` low lanes of `v` for NUL, `'\\'`, empty segments, and dot-leading segments;
