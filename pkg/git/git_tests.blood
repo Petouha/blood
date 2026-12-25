@@ -2683,3 +2683,94 @@ test "core.filemode = false preserves type changes, gitlinks, and staged chmod" 
         }
     }
 }
+
+test "status reports a gitlink whose checked-out HEAD moved" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-gitlink-head")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = join_host(tmp.path(), ["super"])
+        let sub = join_host(dir, ["sub"])
+        std.sys.Fs.make_dir_all(sub)?
+        let _ = run_git(dir, ["init", "-q"])?
+        let _ = run_git(sub, ["init", "-q"])?
+        let commit: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"]
+        let _ = run_git(sub, commit)?
+        let _ = run_git(dir, ["add", "sub"])?
+        let _ = run_git(dir, commit)?
+
+        let repo = git.open(dir)?
+        assert git.status.status(repo, git.status.Options.default())?.len() == 0
+
+        let _ = run_git(sub, commit)?
+        let st = git.status.status(repo, git.status.Options.default())?
+        assert st.len() == 1
+        assert "${st[0].xy()} ${st[0].path}" == " M sub"
+    }
+}
+
+test "status follows the relative .git file of a gitlink that is a linked worktree" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-gitlink-worktree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = join_host(tmp.path(), ["super"])
+        let lib = join_host(tmp.path(), ["lib"])
+        let sub = join_host(dir, ["sub"])
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(lib)?
+        let commit: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"]
+        let _ = run_git(dir, ["init", "-q"])?
+        let _ = run_git(lib, ["init", "-q"])?
+        let _ = run_git(lib, commit)?
+        let _ = run_git(lib, ["worktree", "add", "-q", "-b", "linked", sub.clone()])?
+        // What `git worktree add --relative-paths` writes, which needs git 2.48.
+        std.sys.write_text(join_host(sub, [".git"]), "gitdir: ../../lib/.git/worktrees/sub\n")?
+        std.sys.write_text(join_host(lib, [".git", "worktrees", "sub", "gitdir"]), "../../../../super/sub/.git\n")?
+        let _ = run_git(dir, ["add", "sub"])?
+        let _ = run_git(dir, commit)?
+
+        let repo = git.open(dir)?
+        let _ = run_git(lib, commit)?
+        assert git.status.status(repo, git.status.Options.default())?.len() == 0
+
+        let _ = run_git(sub, commit)?
+        // Git sets this extension too. Older versions refuse the repository from then on.
+        let _ = run_git(lib, ["config", "core.repositoryformatversion", "1"])?
+        let _ = run_git(lib, ["config", "extensions.relativeWorktrees", "true"])?
+        let st = git.status.status(repo, git.status.Options.default())?
+        assert st.len() == 1
+        assert "${st[0].xy()} ${st[0].path}" == " M sub"
+    }
+}
+
+test "status leaves a gitlink alone when its .git cannot be a repository, and fails when it is a broken one" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-gitlink-odd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = join_host(tmp.path(), ["super"])
+        let sub = join_host(dir, ["sub"])
+        std.sys.Fs.make_dir_all(sub)?
+        let commit: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"]
+        let _ = run_git(dir, ["init", "-q"])?
+        let _ = run_git(sub, ["init", "-q"])?
+        let _ = run_git(sub, commit)?
+        let _ = run_git(dir, ["add", "sub"])?
+        let _ = run_git(dir, commit)?
+        let _ = run_git(sub, commit)?
+
+        let repo = git.open(dir)?
+        let dot_git = join_host(sub, [".git"])
+        std.sys.Fs.rename(dot_git, join_host(tmp.path(), ["moved"]))?
+        for target in ["nowhere", ".git"] {
+            std.sys.Fs.symlink(target, dot_git)?
+            assert git.status.status(repo, git.status.Options.default())?.len() == 0
+            std.sys.Fs.remove(dot_git)?
+        }
+        std.sys.write_text(dot_git, "gitdir: ../nowhere\n")?
+        let refused: bool = try { let _ = git.status.status(repo, git.status.Options.default())?; false } catch {
+            git.Error.BadGitFile => true,
+            _ => false,
+        }
+        assert refused
+    }
+}

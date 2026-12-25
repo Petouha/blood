@@ -882,6 +882,18 @@ pub fn check_worktree_entry_at(
     )?
 }
 
+/// `HEAD` of the repository checked out at gitlink directory `abs_path`, or `.None` when it is not
+/// populated (`.git` is missing, out of reach, or neither a file nor a directory) or `HEAD` is unborn.
+priv fn gitlink_head(
+    abs_path: str, fmt: git.ObjectFormat,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // Probe first: `discover` would otherwise walk up into the superproject.
+    let dot_git: str = std.path.join_in(std.path.host_flavor(), abs_path, ".git")
+    let kind: std.sys.FileKind = try { std.sys.Fs.stat(dot_git)?.kind } catch { std.sys.IoError { .. } => return .None }
+    if !(kind is .Dir || kind is .File) { return .None }
+    git.refs.resolve_head_fmt(git.discover(abs_path)?, fmt)?
+}
+
 /// Compares one stage-0 index entry at `abs_path` against the working tree under `file_mode`.
 /// Package-internal for `git.diff` and `git.status`; not public API.
 pub fn git.internal.check_worktree_entry_at(
@@ -915,9 +927,17 @@ pub fn git.internal.check_worktree_entry_at(
             old_mode: 0, new_mode: wm, old_oid: .None, new_oid: .Some(woid),
         })
     }
-    // Submodule / gitlink: only check existence as directory
+    // Submodule / gitlink: a directory is modified when its checked-out `HEAD` differs from the index
     if (old_mode & 0xF000u32) == 0xE000u32 {
-        if st.kind is std.sys.FileKind.Dir { return .None }
+        if st.kind is std.sys.FileKind.Dir {
+            let .Some(expected) = ix.entry_oid(idx) else { return .None }
+            let .Some(head) = gitlink_head(abs_path, expected.fmt)? else { return .None }
+            if head == expected { return .None }
+            return .Some(FileDiff {
+                path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
+                old_mode, new_mode: old_mode, old_oid: .Some(expected), new_oid: .Some(head),
+            })
+        }
         return .Some(FileDiff {
             path: std.text.from_utf8_lossy(e.path(ix)), kind: .TypeChanged,
             old_mode, new_mode: effective_worktree_mode(st, old_mode, file_mode),
