@@ -3619,6 +3619,12 @@ test "fetch_split_deadline splits remaining time safely across addresses" {
     assert fetch_split_deadline(10u64, 12u64, 4u64) == 11u64
     assert fetch_split_deadline(0u64, std.u64.MAX, 2u64) == std.u64.MAX / 2u64
     assert fetch_split_deadline(std.u64.MAX - 10u64, std.u64.MAX, 2u64) == std.u64.MAX - 5u64
+
+    // However many addresses are left, one gets a second, but never more than half of what remains.
+    let s: u64 = 1_000_000_000
+    assert fetch_split_deadline(5 * s, 8 * s, 8) == 6 * s
+    assert fetch_split_deadline(0, 30 * s, 3) == 10 * s
+    assert fetch_split_deadline(0, s, 8) == s / 2
 }
 
 test "ClientReactorCore splits connect deadline across addresses and fails over when first hangs" {
