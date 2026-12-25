@@ -397,7 +397,8 @@ priv fn emit_scalar_fadd(mut out: str, mut fe: FnEmitter, sc: BirScalar, l: str,
 
 /// Emit one `<W x half>` arithmetic op on wasm32 as a vector `float` op (avoiding lane-by-lane
 /// `fpext` `BUILD_VECTOR` lowering) and round each lane back via [[emit_wasm_f16_trunc]].
-priv fn emit_wasm_f16_vec_binop(mut out: str, mut fe: FnEmitter, inst: str, width: u32, lv: str, rv: str) -> str {
+priv fn emit_wasm_f16_vec_binop(mut out: str, mut fe: FnEmitter, op: BirBinOp, width: u32, lv: str, rv: str) -> str {
+    let inst = simple_binary(op, .Float)
     let n = fresh_tmp(mut fe)
     let vt = lane_ty_text("<", ">", "half", width)
     let vtf = lane_ty_text("<", ">", "float", width)
