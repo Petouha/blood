@@ -1,0 +1,4 @@
+Package {
+    name: "cl"
+    entry: "cl.main"
+}

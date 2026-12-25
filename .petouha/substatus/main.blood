@@ -1,0 +1,10 @@
+namespace substatus
+
+pub fn main() fails { git.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        for e in git.status.status(git.open("app")?, git.status.Options.default())? {
+            std.sys.Stdio.write_out("${e.xy()} ${e.path}\n")?
+        }
+        std.sys.Stdio.write_out("end\n")?
+    }
+}

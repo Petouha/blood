@@ -1,0 +1,19 @@
+namespace repro
+
+layer Hello: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        http.Response.text(200, "ok\n")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Hello } {
+        let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { let _ = try signals.close() }
+        let listener = http.listen(18099)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}

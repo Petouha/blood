@@ -1,0 +1,10 @@
+namespace cl
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open("data", std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "record\n")?
+    std.sys.Stdio.write_out("progress: saved\n")?
+    std.sys.Stdio.eprintln("warning: something")
+    std.sys.Stdio.eprintln("end")
+}
