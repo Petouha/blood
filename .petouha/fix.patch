@@ -1,0 +1,93 @@
+diff --git a/pkg/git/diff.blood b/pkg/git/diff.blood
+index 050d1d7..68ce9d0 100644
+--- a/pkg/git/diff.blood
++++ b/pkg/git/diff.blood
+@@ -858,6 +858,7 @@ priv fn hash_worktree_entry(
+ /// Deleted diff for an index entry whose worktree path cannot be present.
+ priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff> {
+     let .Some(e) = ix.entry(idx) else { return .None }
++    if e.assume_unchanged() { return .None }
+     .Some(FileDiff {
+         path: std.text.from_utf8_lossy(e.path(ix)), kind: DeltaKind.Deleted,
+         old_mode: canonical_file_mode(e.mode), new_mode: 0u32,
+@@ -892,7 +893,7 @@ pub fn git.internal.check_worktree_entry_at(
+     file_mode: git.internal.FileMode,
+ ) -> Option<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+     let .Some(e) = ix.entry(idx) else { return .None }
+-    if !e.stage0() || e.skip_worktree() { return .None }
++    if !e.stage0() || e.skip_worktree() || e.assume_unchanged() { return .None }
+     let old_mode = canonical_file_mode(e.mode)
+ 
+     let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs_path)?) } catch {
+diff --git a/pkg/git/git_tests.blood b/pkg/git/git_tests.blood
+index c51c928..b4609e1 100644
+--- a/pkg/git/git_tests.blood
++++ b/pkg/git/git_tests.blood
+@@ -469,6 +469,32 @@ test "diff_trees, diff_blobs, and format_file_patch match git diff-tree" {
+     }
+ }
+ 
++test "status and diff leave assume-unchanged entries alone, edited or deleted, like git" {
++    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
++        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-assume")?
++        defer try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => () }
++        let dir: str = std.path.join(tmp.path(), "repo")
++        std.sys.Fs.make_dir_all(std.path.join(dir, "sub"))?
++        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
++        write_rel(dir, "conf", "one\n")?
++        write_rel(dir, "gone", "two\n")?
++        write_rel(dir, "sub/deep", "three\n")?
++        let _ = git_ok(dir, ["add", "-A"])?
++        let _ = git_ok_dated(dir, ["commit", "-q", "-m", "c1"], "1700010000 +0000")?
++        let _ = git_ok(dir, ["update-index", "--assume-unchanged", "conf", "gone", "sub/deep"])?
++        write_rel(dir, "conf", "local change\n")?
++        std.sys.Fs.remove(std.path.join(dir, "gone"))?
++        std.sys.Fs.remove(std.path.join(dir, "sub/deep"))?
++        std.sys.Fs.remove(std.path.join(dir, "sub"))?
++        assert git_ok(dir, ["status", "--porcelain"])?.stdout.len() == 0u64
++
++        let repo: git.Repo = git.open(dir)?
++        assert git.status.status(repo, git.status.Options.default())?.len() == 0u64
++        let tracked_only: git.status.Options = git.status.Options { include_untracked: false }
++        assert git.status.status(repo, tracked_only)?.len() == 0u64
++    }
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // 6. Status (staged, unstaged, racy same-size edit, untracked, .gitignore, conflicts) vs git CLI
+ // ---------------------------------------------------------------------------------------------
+diff --git a/pkg/git/index/format.blood b/pkg/git/index/format.blood
+index c4431c6..7f4eb23 100644
+--- a/pkg/git/index/format.blood
++++ b/pkg/git/index/format.blood
+@@ -115,6 +115,8 @@ pub struct Entry {
+ }
+ 
+ pub fn Entry.stage0(e: Entry) -> bool { e.stage == 0 }
++/// `git update-index --assume-unchanged` (`CE_VALID`): Git does not compare the file at all.
++pub fn Entry.assume_unchanged(e: Entry) -> bool { (e.flags & 0x8000u16) != 0 }
+ pub fn Entry.skip_worktree(e: Entry) -> bool { (e.extended & EXT_SKIP_WORKTREE) != 0 }
+ pub fn Entry.intent_to_add(e: Entry) -> bool { (e.extended & EXT_INTENT_TO_ADD) != 0 }
+ 
+diff --git a/pkg/git/status.blood b/pkg/git/status.blood
+index 4f9251e..f0d2a03 100644
+--- a/pkg/git/status.blood
++++ b/pkg/git/status.blood
+@@ -414,7 +414,7 @@ priv fn emit_missing_range(
+ ) {
+     for i in lo..hi {
+         let .Some(e) = ix.entry(i) else { continue }
+-        if !e.stage0() || e.skip_worktree() { continue }
++        if !e.stage0() || e.skip_worktree() || e.assume_unchanged() { continue }
+         record_wt_change(std.text.from_utf8_lossy(e.path(ix)), WorktreeState.Deleted, has_conflicts, conflict_masks, mut entries)
+     }
+ }
+@@ -635,7 +635,7 @@ priv fn handle_missing_ix_group(
+     }
+     for k in seg_lo..seg_hi {
+         let .Some(ek) = ix.entry(k) else { continue }
+-        if !ek.stage0() || ek.skip_worktree() { continue }
++        if !ek.stage0() || ek.skip_worktree() || ek.assume_unchanged() { continue }
+         if (ek.mode & 0xF000u32) == git.index.MODE_GITLINK {
+             let raw: [u8] = ek.path(ix)
+             let leaf: str = std.text.from_utf8_lossy(raw[plen..raw.len])
