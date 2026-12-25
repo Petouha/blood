@@ -1,0 +1,149 @@
+diff --git a/std/sys/process/capture.blood b/std/sys/process/capture.blood
+index b8c5df7..621c3d8 100644
+--- a/std/sys/process/capture.blood
++++ b/std/sys/process/capture.blood
+@@ -262,37 +262,6 @@ priv fn spawn_stdin_mode_nonpipe(mode: std.sys.StdinMode, label: str) -> SpawnSt
+     }
+ }
+ 
+-/// Opens a `Stream.File` destination once with `O_WRONLY | O_CREAT | (O_APPEND or O_TRUNC) |
+-/// O_CLOEXEC`, relocates it above stdio (`>= 3`, preserving `FD_CLOEXEC`), and stores it in
+-/// `ends.write` so `spawn_child` duplicates it via `dup2` instead of probing (open+close) and
+-/// reopening inside `posix_spawn` under the signal-table lock.
+-priv fn open_raw_stream_file(mut ends: std.sys.PipeEnds, s: std.sys.Stream) needs { std.os.Libc } fails { std.sys.IoError } {
+-    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, "") };
+-    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, "") };
+-    match s {
+-        std.sys.Stream.File { path, append } => {
+-            let mode_flag: i32 = if append { std.os.O_APPEND } else { std.os.O_TRUNC };
+-            let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | mode_flag | std.os.O_CLOEXEC;
+-            let raw: i32 = try {
+-                let opened: std.os.Fd = std.os.open(path, flags, std.sys.MODE_FILE.to_u32())?;
+-                std.os.into_raw(move opened)
+-            } catch {
+-                std.os.Errno { code } => fail std.sys.io_of(code, path),
+-            };
+-            let lifted: i32 = try {
+-                lift_above_stdio(raw)?
+-            } catch {
+-                std.os.Errno { code } => {
+-                    std.sys.close_raw(raw);
+-                    fail std.sys.io_of(code, path)
+-                },
+-            };
+-            ends.write = end_of(lifted)
+-        },
+-        _ => (),
+-    }
+-}
+-
+ /// Spawns raw-byte command `cmd` with a writable `stdin` pipe according to `opts`.
+ /// Requires `opts.stdin is StdinMode.Pipe` and forbids `Stream.Capture` on `stdout` and `stderr`
+ /// as well as `opts.detached` (failing `IoKind.Invalid`). On POSIX, holds a scoped
+@@ -346,10 +315,6 @@ pub fn std.sys.spawn_stdin_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptio
+         let group: SpawnGroup = SpawnGroup.Raw { own_group: opts.own_group, reset_sigpipe: opts.reset_sigpipe };
+         try {
+             validate_command(c)?;
+-            open_raw_stream_file(mut child.out, c.stdout)?;
+-            if !(is_file(c.stdout) && c.stdout.eq(c.stderr)) {
+-                open_raw_stream_file(mut child.err, c.stderr)?
+-            };
+             pipe_into(mut stdin, c.program)?;
+             spawn_child(mut child, c, SpawnStdin.Pipe { raw: raw_of(stdin.read) }, group)?;
+             close_read(mut stdin);
+diff --git a/std/sys/process/capture/read_pipe.blood b/std/sys/process/capture/read_pipe.blood
+index d810dce..043f0e3 100644
+--- a/std/sys/process/capture/read_pipe.blood
++++ b/std/sys/process/capture/read_pipe.blood
+@@ -57,7 +57,6 @@ pub fn std.sys.spawn_stdout_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOpti
+         let group: SpawnGroup = SpawnGroup.Raw { own_group: opts.own_group, reset_sigpipe: opts.reset_sigpipe };
+         try {
+             validate_command(c)?;
+-            open_raw_stream_file(mut child.err, c.stderr)?;
+             spawn_child(mut child, c, stdin_mode, group)?;
+         } catch {
+             e => {
+@@ -208,10 +207,6 @@ pub fn std.sys.run_raw_inherit(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptio
+         let group: SpawnGroup = SpawnGroup.Raw { own_group: opts.own_group, reset_sigpipe: opts.reset_sigpipe };
+         try {
+             validate_command(c)?;
+-            open_raw_stream_file(mut child.out, c.stdout)?;
+-            if !(is_file(c.stdout) && c.stdout.eq(c.stderr)) {
+-                open_raw_stream_file(mut child.err, c.stderr)?
+-            };
+             spawn_child(mut child, c, stdin_mode, group)?;
+         } catch {
+             e => {
+diff --git a/std/sys/process/spawn.blood b/std/sys/process/spawn.blood
+index f5d9494..8193db2 100644
+--- a/std/sys/process/spawn.blood
++++ b/std/sys/process/spawn.blood
+@@ -581,21 +581,21 @@ priv fn truncate_regular_stream(ends: std.sys.PipeEnds, s: std.sys.Stream) needs
+ }
+ 
+ /// Builds `child`'s file targets, pipes and actions and starts `cmd` in it, in a process group of
+-/// its own with `group` its signal mask when one is given. Any `Stream.File` not already opened by
+-/// a raw launcher is opened once without `O_TRUNC` via `open_stream_file_notrunc` (`O_CLOEXEC`,
+-/// relocated above stdio), truncated only once all stream/pipe/action setup succeeds (if regular),
+-/// and duplicated into the child, sharing one descriptor when `stdout` and `stderr` name the same
+-/// path. Every failure leaves `child` owning what it opened, for `abandon`.
++/// its own with `group` its signal mask when one is given. A `Stream.File` is opened once without
++/// `O_TRUNC` via `open_stream_file_notrunc` (`O_CLOEXEC`, relocated above stdio), truncated only once
++/// all stream/pipe/action setup succeeds (if regular), and duplicated into the child, sharing one
++/// descriptor when `stdout` and `stderr` name the same path. So a launcher must not open it earlier.
++/// Every failure leaves `child` owning what it opened, for `abandon`.
+ priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+     if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
+     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
+     let share_file: bool = is_file(cmd.stdout) && cmd.stdout.eq(cmd.stderr);
+-    let opened_out: bool = if is_file(cmd.stdout) && raw_of(child.out.write) < 0 {
++    let opened_out: bool = if is_file(cmd.stdout) {
+         open_stream_file_notrunc(mut child.out, cmd.stdout)?
+     } else {
+         false
+     };
+-    let opened_err: bool = if !share_file && is_file(cmd.stderr) && raw_of(child.err.write) < 0 {
++    let opened_err: bool = if !share_file && is_file(cmd.stderr) {
+         open_stream_file_notrunc(mut child.err, cmd.stderr)?
+     } else {
+         false
+diff --git a/std/sys/process_tests.blood b/std/sys/process_tests.blood
+index f23b662..c2876e4 100644
+--- a/std/sys/process_tests.blood
++++ b/std/sys/process_tests.blood
+@@ -2905,6 +2905,35 @@ priv fn drain_read_pipe(mut rc: std.sys.ReadPipeChild) -> std.bytes.Bytes needs
+     buf
+ }
+ 
++priv fn raw_files(stdin: std.sys.StdinMode, out: str, err: str) -> std.sys.SpawnOptions {
++    std.sys.SpawnOptions {
++        stdin,
++        stdout: std.sys.Stream.File { path: out.clone() },
++        stderr: std.sys.Stream.File { path: err.clone() },
++        own_group: false,
++        reset_sigpipe: false,
++    }
++}
++
++test "a raw launcher that cannot start leaves an existing Stream.File target as it was" {
++    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
++    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
++        let td = std.r#test.TempDir.with_prefix("blood-raw-trunc")?
++        defer std.r#test.TempDir.close_quiet(move td)
++        let kept = std.r#test.TempDir.join(td, "kept.txt")?
++        let missing = std.r#test.TempDir.join(td, "no-such-folder/err.txt")?
++        std.sys.Fs.write(kept, std.slice.to_vec<u8>("kept"))?
++        assert (try { let _ = std.sys.run_raw_inherit(raw_cmd(["/bin/echo"]), raw_files(.Null, kept, missing))?; false } catch { _ => true })
++        assert std.sys.Fs.read_text(kept)? == "kept"
++        assert (try { std.sys.PipeChild.abort(move std.sys.spawn_stdin_raw(raw_cmd(["/bin/cat"]), raw_files(.Pipe, kept, missing))?); false } catch { _ => true })
++        assert std.sys.Fs.read_text(kept)? == "kept"
++        // Once it starts, the file is emptied first.
++        let ok = std.sys.SpawnOptions { stdin: .Null, stdout: std.sys.Stream.File { path: kept.clone() }, stderr: .Null, own_group: false, reset_sigpipe: false }
++        assert std.sys.run_raw_inherit(raw_cmd(["/bin/sh", "-c", "printf a"]), ok)? == std.sys.Exit.Code { code: 0u8 }
++        assert std.sys.Fs.read_text(kept)? == "a"
++    }
++}
++
+ test "raw POSIX launchers open Stream.File FIFO once without sending premature EOF to waiting reader" {
+     if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+     provide { std.sys.SystemProcess } {
