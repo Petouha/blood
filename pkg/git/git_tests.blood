@@ -2397,6 +2397,79 @@ priv fn sole_status(entries: Vec<git.status.Entry>) -> str needs { std.test.Asse
     "${entries[0].xy()} ${entries[0].path}"
 }
 
+test "git.status sees a same-size replacement that keeps the mtime, even in the same clock tick" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-replaced")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
+        write_rel(dir, "f.txt", "aaaa\n")?
+        // An mtime older than the index keeps the entry out of the racy-git path.
+        let file = std.path.join(dir, "f.txt")
+        let old = std.sys.FileTime.At(std.time.Timestamp { ns: 1_700_000_000_000_000_000 })
+        std.sys.Fs.set_times(file, .Omit, old)?
+        let _ = git_ok(dir, ["add", "f.txt"])?
+        let _ = git_ok_dated(dir, ["commit", "-q", "-m", "base"], "1700020000 +0000")?
+        let before = std.sys.Fs.lstat(file)?
+
+        write_rel(dir, "new", "bbbb\n")?
+        std.sys.Fs.rename(std.path.join(dir, "new"), file)?
+        std.sys.Fs.set_times(file, .Omit, old)?
+        let after = std.sys.Fs.lstat(file)?
+        assert after.modified == before.modified && after.len == before.len && after.inode != before.inode
+        // An index read without OIDs has nothing to compare the content with, so size and mtime decide.
+        let index_time = std.sys.Fs.stat(std.path.join(dir, ".git/index"))?.modified.ns / 1_000_000_000
+        let no_oids = git.index.read_with(std.path.join(dir, ".git"), git.index.Options.default())?
+        assert git.diff.check_worktree_entry_at(file, no_oids, 0, index_time)? is .None
+        assert sole_status(git.status.status(open(dir)?, git.status.Options.default())?) == " M f.txt"
+
+        // Give the entry the new ctime, as when both files were written in one tick: the inode is left.
+        let index = std.path.join(dir, ".git/index")
+        let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(index)?)
+        bytes.put_u32_le(12, (after.changed.ns / 1_000_000_000).to_u32().swap_bytes())
+        bytes.put_u32_le(16, (after.changed.ns % 1_000_000_000).to_u32().swap_bytes())
+        bytes.truncate(bytes.len() - 20)
+        let sum = std.crypto.sha1(bytes.view_of())
+        bytes.push_bytes(sum[0..20])
+        std.sys.Fs.write(index, std.bytes.Bytes.into_vec(move bytes))?
+        assert sole_status(git.status.status(open(dir)?, git.status.Options.default())?) == " M f.txt"
+    }
+}
+
+test "git.status keeps trusting size and mtime for a file that Git converts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-converted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for name in ["autocrlf", "filter", "nested"] {
+            let dir = std.path.join(tmp.path(), name)
+            let sub = if name == "nested" { "sub/" } else { "" }
+            std.sys.Fs.make_dir_all(std.path.join(dir, "sub"))?
+            let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
+            if name == "autocrlf" {
+                let _ = git_ok(dir, ["config", "core.autocrlf", "true"])?
+                write_rel(dir, "f.txt", "one\r\ntwo\r\n")?
+            } else {
+                let _ = git_ok(dir, ["config", "filter.up.clean", "tr a-z A-Z"])?
+                write_rel(dir, "${sub}.gitattributes", "*.txt filter=up\n")?
+                write_rel(dir, "${sub}f.txt", "lower\n")?
+            }
+            let file = std.path.join(dir, "${sub}f.txt")
+            let old = std.sys.FileTime.At(std.time.Timestamp { ns: 1_700_000_000_000_000_000 })
+            std.sys.Fs.set_times(file, .Omit, old)?
+            let _ = git_ok(dir, ["add", "-A"])?
+            let _ = git_ok_dated(dir, ["commit", "-q", "-m", "base"], "1700020000 +0000")?
+            // The same bytes and mtime in a new inode, as in a copied repository.
+            let bytes = std.sys.Fs.read(file)?
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.write(file, bytes)?
+            std.sys.Fs.set_times(file, .Omit, old)?
+            assert git_ok(dir, ["--no-optional-locks", "status", "--porcelain"])?.stdout.len() == 0
+            assert status_is_clean(git.status.status(open(dir)?, git.status.Options.default())?)
+        }
+    }
+}
+
 test "tracked executable file: status and diff respect core.filemode and host default" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("blood-git-filemode")?

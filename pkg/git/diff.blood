@@ -855,6 +855,12 @@ priv fn hash_worktree_entry(
     }
 }
 
+/// Whether the file at `abs_path` has a CRLF line end, which `core.autocrlf` leaves out of the blob.
+priv fn has_crlf(abs_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(abs_path)?
+    std.bytes.find(bytes.view_of(), 0, bytes.len(), b"\r\n") < bytes.len()
+}
+
 /// Deleted diff for an index entry whose worktree path cannot be present.
 priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff> {
     let .Some(e) = ix.entry(idx) else { return .None }
@@ -959,7 +965,15 @@ pub fn git.internal.check_worktree_entry_at(
     } else {
         false
     }
-    if stat_match { return .None }
+    // A replacement can keep size and mtime, and one made in the same clock tick even the ctime, but not
+    // all three and the inode. Git for Windows stores the creation time and no inode. Without an OID to
+    // compare with, or when attributes may convert the file on its way to the blob, hashing proves nothing.
+    let same_file: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+        || ix.entry_oid(idx) is .None || ix.has_attributes()
+        || (st.changed.ns / 1_000_000_000i64 == e.ctime_s.to_i64()
+            && st.changed.ns % 1_000_000_000i64 == e.ctime_ns.to_i64()
+            && (st.inode & 0xffff_ffff) == e.ino.to_u64())
+    if stat_match && same_file { return .None }
 
     // Hash actual content to be 100% certain (eliminates false positives on touch / racy writes)
     let woid = hash_worktree_entry(abs_path, st, ix.object)?
@@ -967,6 +981,7 @@ pub fn git.internal.check_worktree_entry_at(
     if old_oid is .Some(expected) {
         if woid == expected && wt_mode == old_mode { return .None }
     }
+    if stat_match && is_file && has_crlf(abs_path)? { return .None }
     .Some(FileDiff {
         path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
         old_mode, new_mode: wt_mode, old_oid, new_oid: .Some(woid),

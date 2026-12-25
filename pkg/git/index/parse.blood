@@ -170,6 +170,20 @@ priv fn parse_layout(bytes: [u8], opts: Options, fmt: git.ObjectFormat, version:
         if (e.mode & MODE_KIND_MASK) == MODE_GITLINK { has_gitlinks = true }
         if has_conflicts && has_ita && has_gitlinks { break }
     }
+    let has_attributes: bool = false
+    if opts.include_oids {
+        for e in entries {
+            if e.path_len < 14u32 { continue }
+            let end: u64 = (e.path_off + e.path_len).to_u64()
+            let start: u64 = end - 14u64
+            if paths[start] == '.' && (e.path_len == 14u32 || paths[start - 1u64] == '/')
+                && std.bytes.ends_with(paths[start..end], b".gitattributes")
+            {
+                has_attributes = true
+                break
+            }
+        }
+    }
     let tree_ext: Vec<u8> = []
     if opts.include_oids && ext.tree_len > 0u64 {
         tree_ext = Vec.with_capacity_u8(ext.tree_len)
@@ -178,6 +192,7 @@ priv fn parse_layout(bytes: [u8], opts: Options, fmt: git.ObjectFormat, version:
     Index {
         version: version, declared: count, object: fmt, sorted: st.sorted,
         has_conflicts: has_conflicts, has_intent_to_add: has_ita, has_gitlinks: has_gitlinks,
+        has_attributes: has_attributes,
         entries: entries, paths: paths, oids: oids, mtime_ns: mtime_ns, tree_ext: tree_ext,
     }
 }
@@ -223,7 +238,7 @@ priv fn read_flags(bytes: [u8], hdr: [u8], es: u64, limit: u64, version: u32) ->
 
 @inline(always)
 priv fn make_entry(hdr: [u8], off: u64, plen: u64, mode: u32, flags: u16, ext: u16, stage: u8) -> Entry {
-    Entry { path_off: off.to_u32(), path_len: plen.to_u32(), mode: mode, mtime_s: std.bytes.load_u32_be(hdr, 8u64), size: std.bytes.load_u32_be(hdr, 36u64), flags: flags, extended: ext, stage: stage }
+    Entry { path_off: off.to_u32(), path_len: plen.to_u32(), mode: mode, ctime_s: std.bytes.load_u32_be(hdr, 0u64), ctime_ns: std.bytes.load_u32_be(hdr, 4u64), ino: std.bytes.load_u32_be(hdr, 20u64), mtime_s: std.bytes.load_u32_be(hdr, 8u64), size: std.bytes.load_u32_be(hdr, 36u64), flags: flags, extended: ext, stage: stage }
 }
 
 /// Checks `valid` low lanes of `v` for NUL, `'\\'`, empty segments, and dot-leading segments;

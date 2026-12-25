@@ -107,6 +107,10 @@ pub struct Entry {
     priv path_off: u32
     priv path_len: u32
     pub mode: u32
+    pub ctime_s: u32
+    pub ctime_ns: u32
+    /// The low 32 bits of the inode number, as Git stores them.
+    pub ino: u32
     pub mtime_s: u32
     pub size: u32
     pub flags: u16
@@ -189,6 +193,7 @@ pub struct Index {
     priv has_conflicts: bool
     priv has_intent_to_add: bool
     priv has_gitlinks: bool
+    priv has_attributes: bool
     priv entries: Vec<Entry>
     priv paths: Vec<u8>
     priv oids: Vec<u8>
@@ -200,7 +205,7 @@ pub struct Index {
 pub fn Index.empty() -> Index {
     Index {
         version: 0, declared: 0, object: git.ObjectFormat.Sha1, sorted: true,
-        has_conflicts: false, has_intent_to_add: false, has_gitlinks: false,
+        has_conflicts: false, has_intent_to_add: false, has_gitlinks: false, has_attributes: false,
         entries: [], paths: [], oids: [], mtime_ns: [], tree_ext: [],
     }
 }
@@ -211,6 +216,8 @@ pub fn Index.is_sorted(ix: Index) -> bool { ix.sorted }
 pub fn Index.has_conflicts(ix: Index) -> bool { ix.has_conflicts }
 pub fn Index.has_intent_to_add(ix: Index) -> bool { ix.has_intent_to_add }
 pub fn Index.has_gitlinks(ix: Index) -> bool { ix.has_gitlinks }
+/// Whether a kept entry is a `.gitattributes` file. Always `false` without `include_oids`.
+pub fn Index.has_attributes(ix: Index) -> bool { ix.has_attributes }
 
 /// Decodes Git's optional `TREE` cache-tree extension on demand (returns an empty [[CacheTree]]
 /// if absent, parsed without `include_oids`, or malformed). Keeping decoding on demand ensures

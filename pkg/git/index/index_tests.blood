@@ -186,7 +186,7 @@ priv fn entry_at(ix: Index, i: u64) -> Entry needs { std.test.Asserts } {
         .Some(e) => e,
         .None => {
             assert false
-            Entry { path_off: 0, path_len: 0, mode: 0, mtime_s: 0, size: 0, flags: 0, extended: 0, stage: 0 }
+            Entry { path_off: 0, path_len: 0, mode: 0, ctime_s: 0, ctime_ns: 0, ino: 0, mtime_s: 0, size: 0, flags: 0, extended: 0, stage: 0 }
         },
     }
 }
