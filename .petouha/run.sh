@@ -1,5 +1,5 @@
 set -u
-sed -i 's/"std", "compiler", /"std", /' workspace.blood; blood --version
+sed -i -e "s/\"compiler\", //" -e "s/, \"bench\/wasm\/resolver-probe\"//" workspace.blood; grep members workspace.blood; blood --version
 echo "##### $PHASE"
 if [ $PHASE = before ]; then git apply --include='*_tests.blood' .petouha/fix.patch; else git apply .petouha/fix.patch; fi
 git diff --stat
