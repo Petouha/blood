@@ -1,0 +1,5 @@
+Package {
+    name: "substatus"
+    entry: "substatus.main"
+    deps: [Dep { name: "git", caps: [.Fs, .Env, .Process, .Clock, .Random, .Net, .Scheduler] }]
+}

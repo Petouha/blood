@@ -1,0 +1,108 @@
+diff --git a/pkg/git/diff.blood b/pkg/git/diff.blood
+index 050d1d7..3518589 100644
+--- a/pkg/git/diff.blood
++++ b/pkg/git/diff.blood
+@@ -882,6 +882,17 @@ pub fn check_worktree_entry_at(
+     )?
+ }
+ 
++/// `HEAD` of the repository checked out at gitlink directory `abs_path`, or `.None` when it is not
++/// populated (no `.git`) or `HEAD` is unborn.
++priv fn gitlink_head(
++    abs_path: str, fmt: git.ObjectFormat,
++) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
++    // Probe first: `discover` would otherwise walk up into the superproject.
++    let dot_git: str = std.path.join_in(std.path.host_flavor(), abs_path, ".git")
++    if !std.sys.Fs.exists(dot_git)? { return .None }
++    git.refs.resolve_head_fmt(git.discover(abs_path)?, fmt)?
++}
++
+ /// Compares one stage-0 index entry at `abs_path` against the working tree under `file_mode`.
+ /// Package-internal for `git.diff` and `git.status`; not public API.
+ pub fn git.internal.check_worktree_entry_at(
+@@ -915,9 +926,17 @@ pub fn git.internal.check_worktree_entry_at(
+             old_mode: 0, new_mode: wm, old_oid: .None, new_oid: .Some(woid),
+         })
+     }
+-    // Submodule / gitlink: only check existence as directory
++    // Submodule / gitlink: a directory is modified when its checked-out `HEAD` differs from the index
+     if (old_mode & 0xF000u32) == 0xE000u32 {
+-        if st.kind is std.sys.FileKind.Dir { return .None }
++        if st.kind is std.sys.FileKind.Dir {
++            let .Some(expected) = ix.entry_oid(idx) else { return .None }
++            let .Some(head) = gitlink_head(abs_path, expected.fmt)? else { return .None }
++            if head == expected { return .None }
++            return .Some(FileDiff {
++                path: std.text.from_utf8_lossy(e.path(ix)), kind: .Modified,
++                old_mode, new_mode: old_mode, old_oid: .Some(expected), new_oid: .Some(head),
++            })
++        }
+         return .Some(FileDiff {
+             path: std.text.from_utf8_lossy(e.path(ix)), kind: .TypeChanged,
+             old_mode, new_mode: effective_worktree_mode(st, old_mode, file_mode),
+diff --git a/pkg/git/git_tests.blood b/pkg/git/git_tests.blood
+index c51c928..255334f 100644
+--- a/pkg/git/git_tests.blood
++++ b/pkg/git/git_tests.blood
+@@ -2683,3 +2683,61 @@ test "core.filemode = false preserves type changes, gitlinks, and staged chmod"
+         }
+     }
+ }
++
++test "status reports a gitlink whose checked-out HEAD moved" {
++    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
++        let tmp = std.r#test.TempDir.with_prefix("blood-git-gitlink-head")?
++        defer std.r#test.TempDir.close_quiet(move tmp)
++        let dir = join_host(tmp.path(), ["super"])
++        let sub = join_host(dir, ["sub"])
++        std.sys.Fs.make_dir_all(sub)?
++        let _ = run_git(dir, ["init", "-q"])?
++        let _ = run_git(sub, ["init", "-q"])?
++        let commit: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"]
++        let _ = run_git(sub, commit)?
++        let _ = run_git(dir, ["add", "sub"])?
++        let _ = run_git(dir, commit)?
++
++        let repo = git.open(dir)?
++        assert git.status.status(repo, git.status.Options.default())?.len() == 0
++
++        let _ = run_git(sub, commit)?
++        let st = git.status.status(repo, git.status.Options.default())?
++        assert st.len() == 1
++        assert "${st[0].xy()} ${st[0].path}" == " M sub"
++    }
++}
++
++test "status follows the relative .git file of a gitlink that is a linked worktree" {
++    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
++        let tmp = std.r#test.TempDir.with_prefix("blood-git-gitlink-worktree")?
++        defer std.r#test.TempDir.close_quiet(move tmp)
++        let dir = join_host(tmp.path(), ["super"])
++        let lib = join_host(tmp.path(), ["lib"])
++        let sub = join_host(dir, ["sub"])
++        std.sys.Fs.make_dir_all(dir)?
++        std.sys.Fs.make_dir_all(lib)?
++        let commit: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"]
++        let _ = run_git(dir, ["init", "-q"])?
++        let _ = run_git(lib, ["init", "-q"])?
++        let _ = run_git(lib, commit)?
++        let _ = run_git(lib, ["worktree", "add", "-q", "-b", "linked", sub])?
++        // What `git worktree add --relative-paths` writes, which needs git 2.48.
++        std.sys.write_text(join_host(sub, [".git"]), "gitdir: ../../lib/.git/worktrees/sub\n")?
++        std.sys.write_text(join_host(lib, [".git", "worktrees", "sub", "gitdir"]), "../../../../super/sub/.git\n")?
++        let _ = run_git(dir, ["add", "sub"])?
++        let _ = run_git(dir, commit)?
++
++        let repo = git.open(dir)?
++        let _ = run_git(lib, commit)?
++        assert git.status.status(repo, git.status.Options.default())?.len() == 0
++
++        let _ = run_git(sub, commit)?
++        // Git sets this extension too. Older versions refuse the repository from then on.
++        let _ = run_git(lib, ["config", "core.repositoryformatversion", "1"])?
++        let _ = run_git(lib, ["config", "extensions.relativeWorktrees", "true"])?
++        let st = git.status.status(repo, git.status.Options.default())?
++        assert st.len() == 1
++        assert "${st[0].xy()} ${st[0].path}" == " M sub"
++    }
++}
