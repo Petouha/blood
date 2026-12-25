@@ -1,5 +1,8 @@
-/// The packages a bare command sees. Each member holds a `package.blood`; `pkg/**` matches
-/// recursively and `apps/*` matches one directory level. `std` stays first: the standard library loads before every other member.
 Workspace {
-    members: ["std", "compiler", "pkg/**", "docs", "apps/*", "bench/compress", "bench/everyday/etl", "bench/everyday/todobackend", "bench/everyday/webhook-hub", "bench/ui", "bench/wasm/resolver-probe"]
+    members: ["std", "pkg/html", "pkg/schedule", "pkg/time", "pkg/tls", "pkg/tls/io", "pkg/verify", "pkg/http", "apps/repro"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

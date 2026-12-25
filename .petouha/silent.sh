@@ -1,0 +1,1 @@
+for i in 1 2 3; do $1 & PID=$!; sleep 0.7; exec 3<>/dev/tcp/127.0.0.1/18099; sleep $2; s=$(date +%s%N); kill -TERM $PID; wait $PID; echo -n "$(( ($(date +%s%N)-s)/1000000 )) ms  "; exec 3>&-; done; echo
