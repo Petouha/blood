@@ -323,6 +323,77 @@ test "read_progress_ms arms only once a request is partly buffered" {
     assert unsent(piped).starts_with("HTTP/1.1 408 ") && piped.phase() is Phase.Writing { keep: false, .. }
 }
 
+test "a request on a reused connection gets the whole idle_ms from its first byte" {
+    let head = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n"
+    for (progress, step) in [(0u64, 1110u64), (30, 1040)] {
+        let cfg = Config { idle_ms: 100, read_progress_ms: progress }
+        let app = Echo { hits: 0 }
+        let c = Conn.open(cfg, 900)
+        c.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        received_echo(mut c, mut app, echo_routes(), cfg, at(910))
+        wrote(mut c, c.tx.len(), cfg, 915)
+        assert c.phase() == Phase.Reading { until_ms: 1015 }
+
+        // 5 ms before the end of the silence allowed, the next request begins.
+        c.rx.push_str(head)
+        received_echo(mut c, mut app, echo_routes(), cfg, at(1010))
+        assert c.phase() == Phase.Reading { until_ms: step }
+        tick(mut c, cfg, at(1015))
+        assert c.tx.len() == 0
+        for (part, ms) in [("\r\n", 1035u64), ("ab", 1060), ("c", 1085)] {
+            c.rx.push_str(part)
+            received_echo(mut c, mut app, echo_routes(), cfg, at(ms))
+        }
+        // Its later bytes don't move the limit of the whole request.
+        assert c.phase() == Phase.Reading { until_ms: 1110 }
+        c.rx.push_str("d")
+        received_echo(mut c, mut app, echo_routes(), cfg, at(1109))
+        assert app.hits == 2 && unsent(c).starts_with("HTTP/1.1 200 ")
+
+        // The silence before a request is still limited, and so is one that never ends.
+        wrote(mut c, c.tx.len(), cfg, 1200)
+        c.rx.push_str("GET")
+        received_echo(mut c, mut app, echo_routes(), cfg, at(1250))
+        tick(mut c, cfg, at(1350))
+        assert unsent(c).starts_with("HTTP/1.1 408 ") && app.hits == 2
+    }
+}
+
+test "a request that arrives with the end of the one before it gets its own idle_ms" {
+    let cfg = Config { idle_ms: 100 }
+    let app = Echo { hits: 0 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_echo(mut c, mut app, echo_routes(), cfg, at(1))
+    wrote(mut c, c.tx.len(), cfg, 2)
+    c.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\n")
+    received_echo(mut c, mut app, echo_routes(), cfg, at(10))
+    assert c.phase() == Phase.Reading { until_ms: 110 }
+    // One read ends the first POST and begins the second, whose body is still to come.
+    let head = "Content-Length: 1\r\nExpect: 100-continue\r\n\r\n"
+    c.rx.push_str("Content-Length: 1\r\n\r\naPOST /echo HTTP/1.1\r\nHost: x\r\n$head")
+    received_echo(mut c, mut app, echo_routes(), cfg, at(100))
+    wrote(mut c, c.tx.len(), cfg, 101)
+    assert app.hits == 2 && c.phase() == Phase.Reading { until_ms: 200 }
+}
+
+test "an interim 100 on a reused connection keeps the limit its request began with" {
+    let cfg = Config { idle_ms: 100, write_ms: 30 }
+    let app = Echo { hits: 0 }
+    let c = Conn.open(cfg, 0)
+    c.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    received_echo(mut c, mut app, echo_routes(), cfg, at(1))
+    wrote(mut c, c.tx.len(), cfg, 2)
+    c.rx.push_str("POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+    received_echo(mut c, mut app, echo_routes(), cfg, at(90))
+    assert unsent(c).starts_with("HTTP/1.1 100 ") && c.phase() == Phase.Writing { keep: true, until_ms: 120 }
+    wrote(mut c, c.tx.len(), cfg, 95)
+    assert c.phase() == Phase.Reading { until_ms: 190 }
+    c.rx.push_str("a")
+    received_echo(mut c, mut app, echo_routes(), cfg, at(150))
+    assert c.phase() == Phase.Reading { until_ms: 190 }
+}
+
 test "a deadline belongs to its phase and ends with it" {
     let app = Echo { hits: 0 }
     let c = Conn.open(Config {}, 0)

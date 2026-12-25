@@ -41,8 +41,9 @@ pub struct Config {
     /// `std.u16.MAX`. Captured once at [[Conn.open]]; change an open connection with
     /// [[Conn.with_limits]].
     pub max_headers: u64 = MAX_HEADERS,
-    /// How long a whole request may take to arrive, from the connection opening or its last
-    /// answer going out. Bytes of a request do not extend it.
+    /// How long a whole request may take to arrive: the first one from the connection opening, a
+    /// later one from its first byte. Its other bytes do not extend it. Also how long a kept
+    /// connection may stay silent between two requests.
     pub idle_ms: u64 = 60000,
     /// Max gap between arriving chunks while reading a request (`0` = disabled; clamped to
     /// `idle_ms`). Armed by a request's first byte, never before one: an idle connection waits
@@ -140,6 +141,8 @@ priv const STATE_KEEP: u8 = 1;
 priv const STATE_POOL_RX: u8 = 2;
 /// Set by [[mark_resumed]] until the reactor drives `rx[at..]` once without reading.
 priv const STATE_RESUMED: u8 = 4;
+/// Set while a request is arriving, so only its first byte sets its deadline ([[request_until]]).
+priv const STATE_ARRIVING: u8 = 16;
 /// Set by [[mark_wipe_rx]] so `rx` is zeroized before growth, drop, replacement, or pool reuse.
 priv const STATE_WIPE_RX: u8 = 8;
 
@@ -206,6 +209,8 @@ priv struct ReqState {
 /// Only the count survives the request. Gate the next head even on keep-alive.
 priv fn count_answered(mut c: Conn) {
     ReqState.clear_request(mut c.req_state)
+    // The next request sets its own deadline, also when it came in the same read ([[request_until]]).
+    c.state.flags &= 255u8 - STATE_ARRIVING
     if c.req_state.count < std.u32.MAX { c.req_state.count = c.req_state.count + 1 }
 }
 
@@ -269,7 +274,14 @@ priv fn start_reading(mut c: Conn, cfg: Config, now_ms: u64) {
 
 priv fn reading_until(mut c: Conn, cfg: Config, now_ms: u64, total: u64) {
     let step: u64 = read_step_deadline(cfg, now_ms, total)
-    set_state(mut c, PHASE_READING, step, sat_u32(total - step), 0)
+    set_state(mut c, PHASE_READING, step, sat_u32(std.u64.saturating_sub(total, step)), STATE_ARRIVING)
+}
+
+/// When the request arriving on `c` must be whole. On a reused connection its first byte starts a
+/// new `idle_ms`, so the silence before it takes no time away from it.
+priv fn request_until(c: Conn, cfg: Config, now_ms: u64) -> u64 {
+    if c.req_state.count != 0 && (c.state.flags & STATE_ARRIVING) == 0 { return sat_add_u64(now_ms, cfg.idle_ms) }
+    sat_add_u64(c.state.until_ms, c.state.aux.to_u64())
 }
 
 /// A connection accepted at `now_ms`, waiting for its first request. It holds no block until
@@ -1175,11 +1187,10 @@ priv fn complete_body_stream(mut c: Conn, cfg: Config, now_ms: u64) {
     c.req_state.chunk_meta = 0
     c.req_state.chunk_val = 0
     c.req_state.flags = REQ_BODY_COMPLETE
-    let total: u64 = sat_add_u64(now_ms, cfg.idle_ms)
-    if cfg.read_progress_ms > 0 && c.owed() {
-        reading_until(mut c, cfg, now_ms, total)
+    if c.owed() {
+        reading_until(mut c, cfg, now_ms, sat_add_u64(now_ms, cfg.idle_ms))
     } else {
-        set_state(mut c, PHASE_READING, total, 0, 0)
+        start_reading(mut c, cfg, now_ms)
     }
     compact(mut c)
 }
@@ -1354,17 +1365,15 @@ priv fn finish_reading(mut c: Conn, close: bool, cfg: Config, now_ms: u64) {
         // An interim 100 is part of this request, not a new idle interval.
         // Carry its original absolute read cap across partial writes.
         if !close && c.head_checked() && c.state.mode == PHASE_READING {
-            let total: u64 = sat_add_u64(c.state.until_ms, c.state.aux.to_u64())
+            let total: u64 = request_until(c, cfg, now_ms)
             write_end = std.num.min<u64>(write_end, total)
             read_extra = sat_u32(total - write_end)
         }
         set_state(mut c, PHASE_WRITING, write_end, read_extra, if close { 0 } else { STATE_KEEP })
     } else if close {
         set_state(mut c, PHASE_CLOSED, 0, 0, 0)
-    } else if cfg.read_progress_ms > 0 && c.owed() && c.state.mode == PHASE_READING {
-        let total: u64 = sat_add_u64(c.state.until_ms, c.state.aux.to_u64())
-        let next: u64 = read_step_deadline(cfg, now_ms, total)
-        set_state(mut c, PHASE_READING, next, sat_u32(if total > next { total - next } else { 0 }), 0)
+    } else if c.owed() && c.state.mode == PHASE_READING {
+        reading_until(mut c, cfg, now_ms, request_until(c, cfg, now_ms))
     }
 }
 
