@@ -3955,7 +3955,9 @@ test "MakeTuple [f32; 4|8|16] from same-block i32/u32/f16 casts emits direct vec
     u_h4_mc.simd_isa = .WasmSimd128
     u_h4_mc.monotonic_contracts = true
     let ir_h4_mc = emit_fn_unit(u_h4_mc)?
-    assert !ir_h4_mc.contains("fpext <4 x half>") && ir_h4_mc.contains("getelementptr inbounds [4 x float]")
+    assert !ir_h4_mc.contains("%vcf_")
+    assert !ir_h4_mc.contains("= fpext <4 x half> %vci_")
+    assert ir_h4_mc.contains("getelementptr inbounds [4 x float]")
 
     let w_mix = empty_module()
     w_mix.types = [ty_scalar(.I32), ty_scalar(.U32), ty_scalar(.F32), .Array { elem: 2, len: 4 }]
