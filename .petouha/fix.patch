@@ -84,13 +84,17 @@ index b4eda27..a6ae6d1 100644
                  let s = fe.frame.regs[src.to_u64()]
                  emit_cast(mut e.out, fe, kind, body_scalar(m, src_ty), CastOperands { sty, dty, s, d: raw })
 diff --git a/compiler/llvm/llvm_simd_tests.blood b/compiler/llvm/llvm_simd_tests.blood
-index 3ee16dc..edb819f 100644
+index 3ee16dc..a0ba4cd 100644
 --- a/compiler/llvm/llvm_simd_tests.blood
 +++ b/compiler/llvm/llvm_simd_tests.blood
-@@ -2162,6 +2162,107 @@ test "SIMD fma lowers via llvm.fma on wasm32 and wasi, links zero-import, and pr
+@@ -2162,6 +2162,110 @@ test "SIMD fma lowers via llvm.fma on wasm32 and wasi, links zero-import, and pr
      }
  }
  
++priv fn half_probe_add(dst: u32, ty: u32, lhs: u32, rhs: u32) -> BirInst {
++    ir_probe_inst(BirOp.Binary { dst, operand_ty: ty, op: BirBinOp.FloatAdd, lhs, rhs })
++}
++
 +/// `name(a: u16, b: u16, c: u16) -> u16` over the bits of three `f16` values.
 +priv fn half_probe_wire(name: str, target: str, sym_id: u64) -> BirWire {
 +    let m = empty_module()
@@ -106,17 +110,16 @@ index 3ee16dc..edb819f 100644
 +        insts.push(ir_probe_copy_load(i, BirPlace { root: i, projections: [] }))
 +    }
 +    for i in 0u32..3 { insts.push(ir_probe_inst(BirOp.Cast { dst: 3 + i, src_ty: 2, dst_ty: 0, kind: BirCastKind.Bitcast, src: i })) }
-+    let add = |dst: u32, ty: u32, lhs: u32, rhs: u32| -> BirInst { ir_probe_inst(BirOp.Binary { dst, operand_ty: ty, op: BirBinOp.FloatAdd, lhs, rhs }) }
 +    let (ops, extra): (Vec<BirInst>, Vec<u32>) = match name {
 +        // (a + b) + c
-+        "half_sum" => ([add(6, 0, 3, 4), add(7, 0, 6, 5)], [0, 0])
++        "half_sum" => ([half_probe_add(6, 0, 3, 4), half_probe_add(7, 0, 6, 5)], [0, 0])
 +        // (a.to_f32() + b.to_f32()).to_f16() + c, which InstCombine would narrow to the sum above.
 +        "half_cast" => ([
 +            ir_probe_inst(BirOp.Cast { dst: 6, src_ty: 0, dst_ty: 3, kind: BirCastKind.FloatExtend, src: 3 }),
 +            ir_probe_inst(BirOp.Cast { dst: 7, src_ty: 0, dst_ty: 3, kind: BirCastKind.FloatExtend, src: 4 }),
-+            add(8, 3, 6, 7),
++            half_probe_add(8, 3, 6, 7),
 +            ir_probe_inst(BirOp.Cast { dst: 9, src_ty: 3, dst_ty: 0, kind: BirCastKind.FloatTrunc, src: 8 }),
-+            add(10, 0, 9, 5),
++            half_probe_add(10, 0, 9, 5),
 +        ], [3, 3, 3, 0, 0])
 +        // The same sum in every lane.
 +        "half_lanes" => ([
