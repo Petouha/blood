@@ -1,0 +1,70 @@
+diff --git a/pkg/http/fetch_tests.blood b/pkg/http/fetch_tests.blood
+index 7e230cd..1e8390d 100644
+--- a/pkg/http/fetch_tests.blood
++++ b/pkg/http/fetch_tests.blood
+@@ -483,6 +483,21 @@ test "same_origin is case-insensitive and normalizes ports" {
+     assert !http.same_origin(http.parse_url("https://a.test/x")?, http.parse_url("https://b.test/y")?)
+ }
+ 
++test "resolve_location percent-encodes a raw UTF-8 path and query" {
++    let base: http.Url = http.parse_url("http://a.test/dir/page")?
++    assert http.resolve_location(base, "/café")?.target == "/caf%C3%A9"
++    assert http.resolve_location(base, "é/g?q=ü#ß")?.target == "/dir/%C3%A9/g?q=%C3%BC"
++    assert http.resolve_location(base, "?q=é")?.target == "/dir/page?q=%C3%A9"
++    let absolute: http.Url = http.resolve_location(base, "https://b.test/a-long-enough-path/é")?
++    assert absolute.host == "b.test" && absolute.target == "/a-long-enough-path/%C3%A9"
++    let scheme_relative: http.Url = http.resolve_location(base, "//b.test?é=/x")?
++    assert scheme_relative.host == "b.test" && scheme_relative.target == "/?%C3%A9=/x"
++    // A host is not rewritten, and whitespace stays refused.
++    assert (try http.resolve_location(base, "http://bé.test/")) is .Err(_)
++    assert (try http.resolve_location(base, "//bé.test/")) is .Err(_)
++    assert (try http.resolve_location(base, "/é x")) is .Err(_)
++}
++
+ test "only the redirects that mean get turn a post into one" {
+     assert http.redirects_to_get(303, http.Method.Post) && http.redirects_to_get(303, http.Method.Put)
+     assert http.redirects_to_get(301, http.Method.Post) && http.redirects_to_get(302, http.Method.Post)
+diff --git a/pkg/http/h1/fetch.blood b/pkg/http/h1/fetch.blood
+index 8107e32..9f8f179 100644
+--- a/pkg/http/h1/fetch.blood
++++ b/pkg/http/h1/fetch.blood
+@@ -569,11 +569,38 @@ priv fn http.fetch_redirect(move text: str, normalize: bool) -> http.Url fails {
+ 
+ priv const FETCH_LOC_ALLOWED: std.bytes.ByteSet = std.bytes.ByteSet.from_bitmap([0xfffffffe00000000u64, 0x7fffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64])
+ 
++/// `loc` with its raw UTF-8 percent-encoded, as browsers and curl do: servers send it, but no
++/// request line may carry it. ASCII, `%` included, stays as sent.
++priv fn http.fetch_escape_non_ascii(loc: str) -> str {
++    let bytes: [u8] = loc
++    let out: str = std.text.with_capacity(loc.len)
++    let at = 0
++    while at < bytes.len {
++        let from = at
++        let ascii = bytes[from] < 0x80
++        while at < bytes.len && (bytes[at] < 0x80) == ascii { at += 1 }
++        let run: str = loc[from..at]
++        if ascii { out.push(run) } else { std.enc.push_percent(mut out, run, .Component) }
++    }
++    out
++}
++
+ /// The URL a redirect names, read against the URL that sent it (RFC 9110 §10.2.2): absolute URL,
+ /// `//host`, rooted path, bare query, relative path, or fragment. Rejects empty values, any
+ /// whitespace or control byte (including CR/LF anywhere, even inside a fragment), backslashes in
+-/// the authority, userinfo, and any scheme other than `http` or `https`.
++/// the authority, userinfo, a non-ASCII host, and any scheme other than `http` or `https`. Raw
++/// UTF-8 in the path or query is percent-encoded.
+ pub fn http.resolve_location(base: http.Url, loc: str) -> http.Url fails { http.FetchError } {
++    if std.text.is_ascii(loc) { return fetch_resolve(base, loc)? }
++    let url = fetch_resolve(base, fetch_escape_non_ascii(loc))?
++    // A host needs IDNA, not percent-encoding.
++    if url.host.contains("%") && url.host != base.host {
++        fail http.FetchError.BadRedirect { why: "a non-ASCII host in Location" }
++    }
++    url
++}
++
++priv fn http.fetch_resolve(base: http.Url, loc: str) -> http.Url fails { http.FetchError } {
+     if loc.len == 0 { fail http.FetchError.BadRedirect { why: "an empty Location" } }
+     let lb: [u8] = loc
+     let ln: u64 = lb.len
