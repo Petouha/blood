@@ -326,12 +326,8 @@ pub fn emit_binary(mut out: str, mut fe: FnEmitter, op: BirBinOp, x: BinOperands
         }
         _ => {
             let inst: str = simple_binary(op, scalar_class(x.sc))
-            if needs_wasm_f16_round(fe, x.sc, op) {
-                emit_wasm_f16_binop(mut out, mut fe, inst, l, r, d)
-            } else {
-                emit_ir2(mut out, fe, "  ~0 = ~1", 0, d, inst)
-                emit_ir3(mut out, fe, " ~0 ~1, ~2\n", 0, ty, l, r)
-            }
+            emit_ir2(mut out, fe, "  ~0 = ~1", 0, d, inst)
+            emit_ir3(mut out, fe, " ~0 ~1, ~2\n", 0, ty, l, r)
         }
     }
 }
@@ -349,6 +345,12 @@ priv enum WasmF16Src { F32, F64 }
 /// Whether `op` on `sc` must be widened and explicitly rounded to binary16 on `fe.target`.
 priv fn needs_wasm_f16_round(fe: FnEmitter, sc: BirScalar, op: BirBinOp) -> bool {
     target_is_wasm(fe.target) && sc is .F16 && is_float_arith_binop(op)
+}
+
+/// Source width when a `BirOp.Cast` must round to binary16 via [[emit_wasm_f16_trunc]] on wasm32.
+priv fn wasm_f16_trunc_src(fe: FnEmitter, kind: BirCastKind, src_sc: BirScalar, dst_sc: BirScalar) -> Option<WasmF16Src> {
+    if !target_is_wasm(fe.target) || !(kind is .FloatTrunc) || !(dst_sc is .F16) { return .None }
+    match src_sc { .F32 => .Some(.F32), .F64 => .Some(.F64), _ => .None }
 }
 
 /// Narrow `float` or `double` to `half` on wasm32 via the runtime's pure-integer binary16 helper.

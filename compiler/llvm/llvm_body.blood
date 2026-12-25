@@ -225,9 +225,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
             let dty: str = match m.types[dst_ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, dst_ty) }
             let src_sc = body_scalar(m, src_ty)
             let dst_sc = body_scalar(m, dst_ty)
-            let wasm_f16_src: Option<WasmF16Src> = if target_is_wasm(fe.target) && kind is .FloatTrunc && dst_sc is .F16 {
-                match src_sc { .F32 => .Some(.F32), .F64 => .Some(.F64), _ => .None }
-            } else { .None }
+            let wasm_f16_src = wasm_f16_trunc_src(fe, kind, src_sc, dst_sc)
             if fe.monotonic_contracts && (kind is .FloatExtend | .FloatTrunc) && is_float(dst_sc) {
                 let raw = "%fnan_r_${fresh_tmp(mut fe)}"
                 if wasm_f16_src is .Some(wsrc) {
