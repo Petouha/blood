@@ -1,8 +1,8 @@
 diff --git a/compiler/llvm/body/ops.blood b/compiler/llvm/body/ops.blood
-index c31e921..4536128 100644
+index c31e921..a368343 100644
 --- a/compiler/llvm/body/ops.blood
 +++ b/compiler/llvm/body/ops.blood
-@@ -338,6 +338,54 @@ pub fn is_float_arith_binop(op: BirBinOp) -> bool {
+@@ -338,6 +338,48 @@ pub fn is_float_arith_binop(op: BirBinOp) -> bool {
      op is BirBinOp.FloatAdd | BirBinOp.FloatSub | BirBinOp.FloatMul | BirBinOp.FloatDiv | BirBinOp.FloatRem
  }
  
@@ -31,24 +31,18 @@ index c31e921..4536128 100644
 +    emit_half_round(mut out, mut fe, dst, "float", "%hb_$n")
 +}
 +
-+/// [[emit_half_binary]] for `width` lanes; answers the result's name.
++/// [[emit_half_binary]] for each of `width` lanes, as LLVM lowers a `half` vector on wasm32; answers the
++/// result's name.
 +pub fn emit_half_binary_vec(mut out: str, mut fe: FnEmitter, inst: str, width: u32, l: str, r: str) -> str {
-+    let vh = lane_ty_text("<", ">", "half", width)
-+    let vf = lane_ty_text("<", ">", "float", width)
++    let vt = lane_ty_text("<", ">", "half", width)
 +    let n = fresh_tmp(mut fe)
-+    emit_ir3(mut out, fe, "  %hbl_~n = fpext ~0 ~1 to ~2\n", n, vh, l, vf)
-+    emit_ir3(mut out, fe, "  %hbr_~n = fpext ~0 ~1 to ~2\n", n, vh, r, vf)
-+    emit_ir2(mut out, fe, "  %hb_~n = ~0 ~1 %hbl_~n, %hbr_~n\n", n, inst, vf)
 +    let acc: str = "poison"
 +    for i in 0..width.to_u64() {
-+        let lane = "%hbf_${n}_$i"
-+        let half = "%hbh_${n}_$i"
-+        let next = "%hbv_${n}_$i"
-+        emit_ir2(mut out, fe, "  ~0 = extractelement ~1", 0, lane, vf)
-+        emit_ir1(mut out, fe, " %hb_~n, i32 ~0\n", n, "$i")
-+        emit_half_round(mut out, mut fe, half, "float", lane)
-+        emit_ir4(mut out, fe, "  ~0 = insertelement ~1 ~2, half ~3", 0, next, vh, acc, half)
-+        emit_ir1(mut out, fe, ", i32 ~0\n", 0, "$i")
++        let (a, b, d, next) = ("%hva_${n}_$i", "%hvb_${n}_$i", "%hvd_${n}_$i", "%hv_${n}_$i")
++        emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", i, a, vt, l)
++        emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", i, b, vt, r)
++        emit_half_binary(mut out, mut fe, inst, d, a, b)
++        emit_ir4(mut out, fe, "  ~0 = insertelement ~1 ~2, half ~3, i32 ~n\n", i, next, vt, acc, d)
 +        acc = next
 +    }
 +    acc
