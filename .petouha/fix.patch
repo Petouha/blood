@@ -41,7 +41,7 @@ index 050d1d7..3518589 100644
              path: std.text.from_utf8_lossy(e.path(ix)), kind: .TypeChanged,
              old_mode, new_mode: effective_worktree_mode(st, old_mode, file_mode),
 diff --git a/pkg/git/git_tests.blood b/pkg/git/git_tests.blood
-index c51c928..255334f 100644
+index c51c928..2c1a75e 100644
 --- a/pkg/git/git_tests.blood
 +++ b/pkg/git/git_tests.blood
 @@ -2683,3 +2683,61 @@ test "core.filemode = false preserves type changes, gitlinks, and staged chmod"
@@ -86,7 +86,7 @@ index c51c928..255334f 100644
 +        let _ = run_git(dir, ["init", "-q"])?
 +        let _ = run_git(lib, ["init", "-q"])?
 +        let _ = run_git(lib, commit)?
-+        let _ = run_git(lib, ["worktree", "add", "-q", "-b", "linked", sub])?
++        let _ = run_git(lib, ["worktree", "add", "-q", "-b", "linked", sub.clone()])?
 +        // What `git worktree add --relative-paths` writes, which needs git 2.48.
 +        std.sys.write_text(join_host(sub, [".git"]), "gitdir: ../../lib/.git/worktrees/sub\n")?
 +        std.sys.write_text(join_host(lib, [".git", "worktrees", "sub", "gitdir"]), "../../../../super/sub/.git\n")?
