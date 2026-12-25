@@ -675,7 +675,10 @@ priv fn ur_sync_timer(mut st: UringState, idx: u64) {
         return
     }
     let due: Option<u64> = match st.slots[idx].kind {
-        .Http => st.slots[idx].conn.phase().deadline()
+        .Http => {
+            let first: Option<u64> = if st.phase is .Draining { first_request_until(st.slots[idx].conn, st.cfg) } else { .None }
+            min_opt_u64(st.slots[idx].conn.phase().deadline(), first)
+        }
         .Stream(s) => sse_deadline(s, uring_slot_pending(st.slots[idx]) > 0u64)
         .ResumeHttp { until_ms } | .Detach { until_ms } => .Some(until_ms)
     }
@@ -1202,7 +1205,9 @@ priv fn sweep_uring_drain_slot(mut ring: std.sys.Uring, mut st: UringState, idx:
             {
                 begin_uring_close(mut ring, mut st, idx, .Shutdown)
             } else {
+                // A silent connection is due at the end of its first second (`ur_expire_timers_and_drain`).
                 st.slots[idx].conn.close_after_write()
+                ur_sync_timer(mut st, idx)
             }
         }
     }
@@ -1232,6 +1237,10 @@ priv fn ur_expire_timers_and_drain(mut ring: std.sys.Uring, mut st: UringState, 
             .Stream(_) => uring_stream_on_timer(mut ring, mut st, slot, cur.ms)
             .Detach | .ResumeHttp => begin_uring_close(mut ring, mut st, slot, .WriteTimeout)
             .Http => {
+                if st.phase is .Draining && first_request_until(st.slots[slot].conn, st.cfg) is .Some(at) && cur.ms >= at {
+                    begin_uring_close(mut ring, mut st, slot, .Shutdown)
+                    continue
+                }
                 let before: Phase = st.slots[slot].conn.phase()
                 tick(mut st.slots[slot].conn, st.cfg, cur)
                 ur_after_phase_change(mut ring, mut st, slot, before, cur.ms)

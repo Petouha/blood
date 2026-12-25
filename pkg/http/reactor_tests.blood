@@ -1365,7 +1365,7 @@ test "a drain answers a queued first request and drops a pipelined second reques
         let app = Greet { hits: 0 }
         let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
         defer r.close(mut t)
-        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 900)?
         assert r.open == 2
         t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
         t.peers[1].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -1405,13 +1405,50 @@ test "a drain answers a queued first request and drops a pipelined second reques
     }
 }
 
+test "a drain waits one second from its accept for a silent connection, not the whole drain" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 1 << 20)
+        let _ = t.backlog.remove(1) ?? 0
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        defer r.close(mut t)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.backlog.push(101)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 2500)?
+        // Peer 0 is a spare connection, silent for three seconds. Peer 1 is half a second old.
+        r.begin_drain(mut t, 3000, 5000)
+        assert t.peers[0].closed && !t.peers[1].closed
+        r.wait_until(3000, .None)?
+        assert std.sys.test_poll_last_timeout(r.poll) == .Some(500_000_000)
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 3499)?
+        assert !t.peers[1].closed
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 3500)?
+        assert t.peers[1].closed && r.is_drained()
+    }
+}
+
+test "a drain keeps a new connection whose idle deadline is past the end of the clock" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config { idle_ms: std.u64.MAX }, MEM_LISTENER, 10)?
+        defer r.close(mut t)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 5000)?
+        r.begin_drain(mut t, 5100, 5000)
+        assert !t.peers[0].closed
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 5200)?
+        assert app.hits == 1 && t.peers[0].got.contains("200 OK")
+    }
+}
+
 test "a drain answers a partial first request before drain_ms and closes stalled ones at drain_ms" {
     provide { std.sys.Poll.Test } {
         let t = mem_net(3, 1 << 20)
         let app = Greet { hits: 0 }
         let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
         defer r.close(mut t)
-        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 900)?
         assert r.open == 3
         r.begin_drain(mut t, 1000, 250)
         assert r.open == 3
