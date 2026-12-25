@@ -1,0 +1,255 @@
+diff --git a/compiler/llvm/body/ops.blood b/compiler/llvm/body/ops.blood
+index c31e921..4536128 100644
+--- a/compiler/llvm/body/ops.blood
++++ b/compiler/llvm/body/ops.blood
+@@ -338,6 +338,54 @@ pub fn is_float_arith_binop(op: BirBinOp) -> bool {
+     op is BirBinOp.FloatAdd | BirBinOp.FloatSub | BirBinOp.FloatMul | BirBinOp.FloatDiv | BirBinOp.FloatRem
+ }
+ 
++/// Whether results of type `sc` have to be rounded explicitly on `target`. LLVM's WebAssembly backend
++/// kept `half` results in `float` precision before LLVM 22, and InstCombine turns
++/// `fptrunc(fadd(fpext, fpext))` into the same `fadd half`.
++pub fn rounds_half(target: LlvmTarget, sc: BirScalar) -> bool { sc is BirScalar.F16 && target_is_wasm(target) }
++
++/// The `half` nearest to `src`, a `float` or `double` (`fty`), into `dst`. LLVM has no fold that joins
++/// `llvm.convert.to.fp16` with the operation before it, as it has for `fptrunc`.
++pub fn emit_half_round(mut out: str, mut fe: FnEmitter, dst: str, fty: str, src: str) {
++    let suf = if fty == "double" { "f64" } else { "f32" }
++    fe.traps.sites.push(decl_row("@llvm.convert.to.fp16.$suf", "declare i16 @llvm.convert.to.fp16.$suf($fty) nounwind readnone"))
++    let n = fresh_tmp(mut fe)
++    emit_ir3(mut out, fe, "  %hr_~n = call i16 @llvm.convert.to.fp16.~0(~1 ~2)\n", n, suf, fty, src)
++    emit_ir1(mut out, fe, "  ~0 = bitcast i16 %hr_~n to half\n", n, dst)
++}
++
++/// `half` arithmetic for [[rounds_half]]: `inst` in `float`, then one rounding. `float` has more than
++/// twice the digits of `half`, so rounding twice gives the correctly rounded result.
++pub fn emit_half_binary(mut out: str, mut fe: FnEmitter, inst: str, dst: str, l: str, r: str) {
++    let n = fresh_tmp(mut fe)
++    emit_ir1(mut out, fe, "  %hbl_~n = fpext half ~0 to float\n", n, l)
++    emit_ir1(mut out, fe, "  %hbr_~n = fpext half ~0 to float\n", n, r)
++    emit_ir1(mut out, fe, "  %hb_~n = ~0 float %hbl_~n, %hbr_~n\n", n, inst)
++    emit_half_round(mut out, mut fe, dst, "float", "%hb_$n")
++}
++
++/// [[emit_half_binary]] for `width` lanes; answers the result's name.
++pub fn emit_half_binary_vec(mut out: str, mut fe: FnEmitter, inst: str, width: u32, l: str, r: str) -> str {
++    let vh = lane_ty_text("<", ">", "half", width)
++    let vf = lane_ty_text("<", ">", "float", width)
++    let n = fresh_tmp(mut fe)
++    emit_ir3(mut out, fe, "  %hbl_~n = fpext ~0 ~1 to ~2\n", n, vh, l, vf)
++    emit_ir3(mut out, fe, "  %hbr_~n = fpext ~0 ~1 to ~2\n", n, vh, r, vf)
++    emit_ir2(mut out, fe, "  %hb_~n = ~0 ~1 %hbl_~n, %hbr_~n\n", n, inst, vf)
++    let acc: str = "poison"
++    for i in 0..width.to_u64() {
++        let lane = "%hbf_${n}_$i"
++        let half = "%hbh_${n}_$i"
++        let next = "%hbv_${n}_$i"
++        emit_ir2(mut out, fe, "  ~0 = extractelement ~1", 0, lane, vf)
++        emit_ir1(mut out, fe, " %hb_~n, i32 ~0\n", n, "$i")
++        emit_half_round(mut out, mut fe, half, "float", lane)
++        emit_ir4(mut out, fe, "  ~0 = insertelement ~1 ~2, half ~3", 0, next, vh, acc, half)
++        emit_ir1(mut out, fe, ", i32 ~0\n", 0, "$i")
++        acc = next
++    }
++    acc
++}
++
+ /// Canonicalize scalar NaN values in `raw` to the canonical quiet NaN (`0x7e00` / `0x7fc0_0000` /
+ /// `0x7ff8_0000_0000_0000`) and write the selected result into the caller's `dst` SSA name (using
+ /// `%fnan_c_<n>` and `%fnan_u_<n>` temporaries). Non-NaN inputs (including `-0.0`) pass through
+diff --git a/compiler/llvm/llvm_body.blood b/compiler/llvm/llvm_body.blood
+index b4eda27..a6ae6d1 100644
+--- a/compiler/llvm/llvm_body.blood
++++ b/compiler/llvm/llvm_body.blood
+@@ -189,7 +189,9 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
+             let lty: str = match m.types[operand_ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, operand_ty) }
+             let mn: str = if inst is BirBinOp.IntAddNoWrap { if sign { "add nsw" } else { "add nuw" } } else if inst is BirBinOp.IntSubNoWrap { if sign { "sub nsw" } else { "sub nuw" } } else if inst is BirBinOp.IntMulNoWrap { if sign { "mul nsw" } else { "mul nuw" } } else { simple_binary(inst, scalar_class(sc)) }
+             if mn.len() > 0 {
+-                if fe.monotonic_contracts && is_float(sc) && is_float_arith_binop(inst) {
++                if rounds_half(c.target, sc) && is_float_arith_binop(inst) {
++                    emit_half_binary(mut e.out, mut fe, mn, reg_ssa(fe, dst), reg_ssa(fe, lhs), reg_ssa(fe, rhs))
++                } else if fe.monotonic_contracts && is_float(sc) && is_float_arith_binop(inst) {
+                     let raw = "%fnan_r_${fresh_tmp(mut fe)}"
+                     e.out.push("  "); e.out.push(raw); e.out.push(" = "); e.out.push(mn); e.out.push(" "); e.out.push(lty); e.out.push(" "); e.out.push(fe.frame.regs[lhs.to_u64()]); e.out.push(", "); e.out.push(fe.frame.regs[rhs.to_u64()]); push_inst_end(mut e.out, fe)
+                     emit_canon_nan(mut e.out, mut fe, sc, reg_ssa(fe, dst), raw)?
+@@ -217,7 +219,9 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
+             let sty: str = match m.types[src_ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, src_ty) }
+             let dty: str = match m.types[dst_ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, dst_ty) }
+             let dst_sc = body_scalar(m, dst_ty)
+-            if fe.monotonic_contracts && (kind is BirCastKind.FloatExtend | BirCastKind.FloatTrunc) && is_float(dst_sc) {
++            if kind is BirCastKind.FloatTrunc && rounds_half(c.target, dst_sc) {
++                emit_half_round(mut e.out, mut fe, reg_ssa(fe, dst), sty, reg_ssa(fe, src))
++            } else if fe.monotonic_contracts && (kind is BirCastKind.FloatExtend | BirCastKind.FloatTrunc) && is_float(dst_sc) {
+                 let raw = "%fnan_r_${fresh_tmp(mut fe)}"
+                 let s = fe.frame.regs[src.to_u64()]
+                 emit_cast(mut e.out, fe, kind, body_scalar(m, src_ty), CastOperands { sty, dty, s, d: raw })
+diff --git a/compiler/llvm/llvm_simd_tests.blood b/compiler/llvm/llvm_simd_tests.blood
+index 3ee16dc..edb819f 100644
+--- a/compiler/llvm/llvm_simd_tests.blood
++++ b/compiler/llvm/llvm_simd_tests.blood
+@@ -2162,6 +2162,107 @@ test "SIMD fma lowers via llvm.fma on wasm32 and wasi, links zero-import, and pr
+     }
+ }
+ 
++/// `name(a: u16, b: u16, c: u16) -> u16` over the bits of three `f16` values.
++priv fn half_probe_wire(name: str, target: str, sym_id: u64) -> BirWire {
++    let m = empty_module()
++    // 0: f16, 1: simd<f16, 4>, 2: u16, 3: f32, 4: u64
++    m.types = [ty_scalar(BirScalar.F16), BirTypeNode.Simd { lane: BirScalar.F16, width: 4 }, ty_scalar(BirScalar.U16), ty_scalar(BirScalar.F32), ty_scalar(BirScalar.U64)]
++    m.refs = [tcallee(sym_id)]
++    let params: Vec<BirParam> = []
++    let slots: Vec<BirSlot> = []
++    let insts: Vec<BirInst> = []
++    for i in 0u32..3 {
++        params.push(BirParam { name: "p$i", slot: i, ty: 2, convention: ParamConvention.Read })
++        slots.push(BirSlot { id: i, name: "p$i", ty: 2, kind: BirSlotKind.ParamValue })
++        insts.push(ir_probe_copy_load(i, BirPlace { root: i, projections: [] }))
++    }
++    for i in 0u32..3 { insts.push(ir_probe_inst(BirOp.Cast { dst: 3 + i, src_ty: 2, dst_ty: 0, kind: BirCastKind.Bitcast, src: i })) }
++    let add = |dst: u32, ty: u32, lhs: u32, rhs: u32| -> BirInst { ir_probe_inst(BirOp.Binary { dst, operand_ty: ty, op: BirBinOp.FloatAdd, lhs, rhs }) }
++    let (ops, extra): (Vec<BirInst>, Vec<u32>) = match name {
++        // (a + b) + c
++        "half_sum" => ([add(6, 0, 3, 4), add(7, 0, 6, 5)], [0, 0])
++        // (a.to_f32() + b.to_f32()).to_f16() + c, which InstCombine would narrow to the sum above.
++        "half_cast" => ([
++            ir_probe_inst(BirOp.Cast { dst: 6, src_ty: 0, dst_ty: 3, kind: BirCastKind.FloatExtend, src: 3 }),
++            ir_probe_inst(BirOp.Cast { dst: 7, src_ty: 0, dst_ty: 3, kind: BirCastKind.FloatExtend, src: 4 }),
++            add(8, 3, 6, 7),
++            ir_probe_inst(BirOp.Cast { dst: 9, src_ty: 3, dst_ty: 0, kind: BirCastKind.FloatTrunc, src: 8 }),
++            add(10, 0, 9, 5),
++        ], [3, 3, 3, 0, 0])
++        // The same sum in every lane.
++        "half_lanes" => ([
++            ir_probe_inst(BirOp.LaneSplat { dst: 6, ty: 1, src: 3 }),
++            ir_probe_inst(BirOp.LaneSplat { dst: 7, ty: 1, src: 4 }),
++            ir_probe_inst(BirOp.LaneSplat { dst: 8, ty: 1, src: 5 }),
++            ir_probe_inst(BirOp.LaneBinary { dst: 9, ty: 1, op: BirBinOp.FloatAdd, lhs: 6, rhs: 7 }),
++            ir_probe_inst(BirOp.LaneBinary { dst: 10, ty: 1, op: BirBinOp.FloatAdd, lhs: 9, rhs: 8 }),
++            ir_probe_const(11, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 3 }),
++            ir_probe_inst(BirOp.LaneGet { dst: 12, ty: 1, src: 10, index: 11, bounds: Bounds.Proved }),
++        ], [1, 1, 1, 1, 1, 4, 0])
++        // a + a + a + a
++        _ => ([
++            ir_probe_inst(BirOp.LaneSplat { dst: 6, ty: 1, src: 3 }),
++            ir_probe_inst(BirOp.LaneOp { dst: Option.Some(7), ty: 1, kind: LaneOpKind.ReduceAdd, args: [6], place: Option.None, bounds: Bounds.Proved }),
++        ], [1, 0])
++    }
++    insts.append_move(move ops)
++    let regs: Vec<u32> = [2, 2, 2, 0, 0, 0]
++    regs.append_move(move extra)
++    let last = regs.len().to_u32()
++    insts.push(ir_probe_inst(BirOp.Cast { dst: last, src_ty: 0, dst_ty: 2, kind: BirCastKind.Bitcast, src: last - 1 }))
++    regs.push(2)
++    let f = ir_probe_fn(0, params, slots, 2, regs, insts, last)
++    f.export_name = Option.Some(name.clone())
++    m.functions.push(BirFunctionEntry { def: 0, function: f })
++    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
++}
++
++test "f16 results are rounded to 16 bits on wasm32, whatever the LLVM version" {
++    provide { std.os.Libc } {
++        let triple = "wasm32-unknown-unknown"
++        let names = ["half_sum", "half_cast", "half_lanes", "half_reduce"]
++        let units: Vec<UnitInput> = []
++        for i in 0..names.len() {
++            let u = ir_probe_unit(half_probe_wire(names[i], triple, 0x8901 + i), [])?
++            u.rt_mode = RtMode.Library
++            u.simd_isa = SimdIsa.WasmSimd128
++            let ir = emit_fn_unit(u.clone())?
++            assert ir.contains("call i16 @llvm.convert.to.fp16.f32(float ") && !ir.contains("fadd half ") && !ir.contains("fadd <4 x half>") && !ir.contains("fptrunc")
++            units.push(move u)
++        }
++        let native = ir_probe_unit(half_probe_wire("half_sum", "x86_64-unknown-linux-gnu", 0x8911), [])?
++        assert emit_fn_unit(native)?.contains("fadd half ")
++
++        let cc = ir_judge_cc(); assert cc != ""
++        let ld = simd_find_wasm_ld()
++        let js = simd_find_js_runner()
++        if ld == "" || js == "" { return }
++        let toolchains: Vec<(str, str)> = [(cc, ld)]
++        if simd_exe_ok("/usr/lib/llvm-21/bin/clang") && simd_exe_ok("/usr/lib/llvm-21/bin/wasm-ld") {
++            toolchains.push(("/usr/lib/llvm-21/bin/clang", "/usr/lib/llvm-21/bin/wasm-ld"))
++        }
++        let dir = std.os.temp_dir("/tmp", "blood-wasm-half")?
++        defer { let _ = (try std.os.remove_all(dir)).ok() }
++        shard_test_write("$dir/shard.ll", emit_fn_shard(units, ShardConfig { target: triple })?)?
++        shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: triple, arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library })?)?
++        shard_test_write("$dir/judge.cjs", "const e = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[2]))).exports
++// 2048 + 1 is a tie and rounds to 2048, twice. In f32 precision the sum is 2050.
++const sum = [0x6800, 0x3c00, 0x3c00]
++console.log(e.half_sum(...sum), e.half_cast(...sum), e.half_lanes(...sum), e.half_reduce(0x3c03, 0, 0))
++")?
++        for (c, l) in toolchains {
++            for opt in ["-O0", "-O3"] {
++                for stem in ["rt", "shard"] {
++                    let _ = simd_run_checked(c, ["--target=$triple", "-x", "ir", "-msimd128", "-Wno-override-module", opt, "-c", "$dir/$stem.ll", "-o", "$dir/$stem.o"], "clang $stem")?
++                }
++                let _ = simd_run_checked(l, ["--no-entry", "--gc-sections", "$dir/rt.o", "$dir/shard.o", "-o", "$dir/half.wasm"], "wasm-ld")?
++                let got = simd_run_checked(js, ["$dir/judge.cjs", "$dir/half.wasm"], "f16 judge")?
++                assert got == "26624 26624 26624 17411\n"
++            }
++        }
++    }
++}
++
+ test "f32x4/f32x8/f64x2/i32x4 LoadSlice emit element-aligned loads, read guard-page tails, and trap OOB" {
+     provide { std.os.Libc } {
+         let cc = ir_judge_cc(); assert cc != ""
+diff --git a/compiler/llvm/simd/lane_arith.blood b/compiler/llvm/simd/lane_arith.blood
+index 08094f4..37fbe5b 100644
+--- a/compiler/llvm/simd/lane_arith.blood
++++ b/compiler/llvm/simd/lane_arith.blood
+@@ -298,6 +298,11 @@ pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, o
+         _ => {
+             let inst = simple_binary(op, arith)
+             if inst.len() == 0 { fail BodyGap { reason: "lane_binary: unsupported vector op" } }
++            if rounds_half(fe.target, parts.scalar) && is_float_arith_binop(op) {
++                let res = emit_half_binary_vec(mut out, mut fe, inst, parts.width, lv, rv)
++                bind_lane_vec(mut out, fe, dst, vt, res, al)
++                return
++            }
+             emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+             let res = if fe.monotonic_contracts && fp && is_float_arith_binop(op) { emit_canon_nan_vec(mut out, mut fe, parts.scalar, parts.width, "%lnb_c_$n") } else { "%lnb_c_$n" }
+             bind_lane_vec(mut out, fe, dst, vt, res, al)
+diff --git a/compiler/llvm/simd/lane_ops.blood b/compiler/llvm/simd/lane_ops.blood
+index 89931d0..466ce52 100644
+--- a/compiler/llvm/simd/lane_ops.blood
++++ b/compiler/llvm/simd/lane_ops.blood
+@@ -188,6 +188,15 @@ priv fn emit_lane_sat(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: Lan
+     bind_lane_vec(mut out, fe, d, ctx.vt, "%lsat_$n", ctx.al)
+ }
+ 
++/// `dst = a + b` for one float lane.
++priv fn emit_lane_fadd(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: str, a: str, b: str) {
++    if rounds_half(ctx.c.target, ctx.parts.scalar) {
++        emit_half_binary(mut out, mut fe, "fadd", dst, a, b)
++    } else {
++        emit_ir4(mut out, fe, "  ~0 = fadd ~1 ~2, ~3\n", 0, dst, ctx.t, a, b)
++    }
++}
++
+ priv fn emit_lane_reduce_add(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
+     let Option.Some(d) = dst else { fail BodyGap { reason: "lane reduce_add missing dst" } }
+     let vv = load_lane_value(mut out, mut fe, ctx.c.f, args[0], ctx.vt, ctx.al)
+@@ -203,7 +212,7 @@ priv fn emit_lane_reduce_add(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, ds
+                 let e = "%lra_e_${n}_$i"
+                 emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", i, e, ctx.vt, vv)
+                 let to = "%lra_${i}_$n"
+-                emit_ir4(mut out, fe, "  ~0 = fadd ~1 ~2, ~3\n", 0, to, ctx.t, acc, e)
++                emit_lane_fadd(mut out, mut fe, ctx, to, acc, e)
+                 acc = to
+             }
+             let last = ctx.w - 1
+@@ -211,10 +220,10 @@ priv fn emit_lane_reduce_add(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, ds
+             emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", last, el, ctx.vt, vv)
+             if fe.monotonic_contracts {
+                 let raw = "%lra_raw_${n}"
+-                emit_ir4(mut out, fe, "  ~0 = fadd ~1 ~2, ~3\n", 0, raw, ctx.t, acc, el)
++                emit_lane_fadd(mut out, mut fe, ctx, raw, acc, el)
+                 emit_canon_nan(mut out, mut fe, ctx.parts.scalar, dreg, raw)?
+             } else {
+-                emit_ir4(mut out, fe, "  ~0 = fadd ~1 ~2, ~3\n", 0, dreg, ctx.t, acc, el)
++                emit_lane_fadd(mut out, mut fe, ctx, dreg, acc, el)
+             }
+         }
+     } else {
