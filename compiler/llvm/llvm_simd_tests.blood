@@ -1958,7 +1958,7 @@ priv fn fma_export_probe_wire(scalar: BirScalar, width: u32, target: str, sym_id
 }
 
 @derive(Copy)
-priv enum WasmFmaOpt { O0, O3, ThinLto }
+priv enum WasmOptLevel { O0, O3, ThinLto }
 
 priv fn simd_find_wasm_ld() -> str needs { std.os.Libc } {
     let named = ir_judge_env("BLOOD_WASM_LD")
@@ -2033,7 +2033,7 @@ priv fn simd_link_wasm_shard_matrix(
     shard_test_write("$dir/shard_${ttag}.ll", spec.shard_ir)?
     shard_test_write("$dir/rt_${ttag}.ll", rt_ir)?
     for (tc_cc, tc_ld, tc_tag) in toolchains {
-        for opt in [WasmFmaOpt.O0, .O3, .ThinLto] {
+        for opt in [WasmOptLevel.O0, .O3, .ThinLto] {
             let otag = match opt { .O0 => "o0", .O3 => "o3", .ThinLto => "lto" }
             let tag = "${ttag}_${tc_tag}_${otag}"
             for stem in ["rt", "shard"] {

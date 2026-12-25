@@ -193,13 +193,13 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
                 if fe.monotonic_contracts && is_float(sc) && is_float_arith_binop(inst) {
                     let raw = "%fnan_r_${fresh_tmp(mut fe)}"
                     if round_f16 {
-                        emit_wasm_f16_binop(mut e.out, mut fe, mn, reg_ssa(fe, lhs), reg_ssa(fe, rhs), raw)
+                        emit_wasm_f16_binop(mut e.out, mut fe, inst, reg_ssa(fe, lhs), reg_ssa(fe, rhs), raw)
                     } else {
                         e.out.push("  "); e.out.push(raw); e.out.push(" = "); e.out.push(mn); e.out.push(" "); e.out.push(lty); e.out.push(" "); e.out.push(fe.frame.regs[lhs.to_u64()]); e.out.push(", "); e.out.push(fe.frame.regs[rhs.to_u64()]); push_inst_end(mut e.out, fe)
                     }
                     emit_canon_nan(mut e.out, mut fe, sc, reg_ssa(fe, dst), raw)?
                 } else if round_f16 {
-                    emit_wasm_f16_binop(mut e.out, mut fe, mn, reg_ssa(fe, lhs), reg_ssa(fe, rhs), reg_ssa(fe, dst))
+                    emit_wasm_f16_binop(mut e.out, mut fe, inst, reg_ssa(fe, lhs), reg_ssa(fe, rhs), reg_ssa(fe, dst))
                 } else {
                     e.out.push("  "); e.out.push(fe.frame.regs[dst.to_u64()]); e.out.push(" = "); e.out.push(mn); e.out.push(" "); e.out.push(lty); e.out.push(" "); e.out.push(fe.frame.regs[lhs.to_u64()]); e.out.push(", "); e.out.push(fe.frame.regs[rhs.to_u64()]); push_inst_end(mut e.out, fe)
                 }

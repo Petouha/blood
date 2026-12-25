@@ -219,32 +219,19 @@ priv fn wasm_f16_vec_binop_wire(op: BirBinOp, width: u32, target: str, sym_id: u
     // 0: f16, 1: f32, 2: u64, 3: simd<f16, W>
     m.types = [ty_scalar(.F16), ty_scalar(.F32), ty_scalar(.U64), .Simd { lane: .F16, width }]
     m.refs = [tcallee(sym_id)]
-    let params: Vec<BirParam> = [
-        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
-        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
-        BirParam { name: "c", slot: 2, ty: 1, convention: .Read },
-    ]
-    let slots: Vec<BirSlot> = [
-        BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
-        BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
-        BirSlot { id: 2, name: "c", ty: 1, kind: .ParamValue },
-    ]
-    let insts: Vec<BirInst> = [
-        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
-        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
-        ir_probe_copy_load(2, BirPlace { root: 2, projections: [] }),
-        ir_probe_inst(.Cast { dst: 3, src_ty: 1, dst_ty: 0, kind: .FloatTrunc, src: 0 }),
-        ir_probe_inst(.Cast { dst: 4, src_ty: 1, dst_ty: 0, kind: .FloatTrunc, src: 1 }),
-        ir_probe_inst(.Cast { dst: 5, src_ty: 1, dst_ty: 0, kind: .FloatTrunc, src: 2 }),
-        ir_probe_inst(.LaneSplat { dst: 6, ty: 3, src: 3 }),
-        ir_probe_inst(.LaneSplat { dst: 7, ty: 3, src: 4 }),
-        ir_probe_inst(.LaneSplat { dst: 8, ty: 3, src: 5 }),
-        ir_probe_inst(.LaneBinary { dst: 9, ty: 3, op, lhs: 6, rhs: 7 }),
-        ir_probe_inst(.LaneBinary { dst: 10, ty: 3, op, lhs: 9, rhs: 8 }),
-        ir_probe_inst(.Const { dst: 11, value: .Scalar { scalar: .U64, bits: 0 } }),
-        ir_probe_inst(.LaneGet { dst: 12, ty: 3, src: 10, index: 11, bounds: .Proved }),
-        ir_probe_inst(.Cast { dst: 13, src_ty: 0, dst_ty: 1, kind: .FloatExtend, src: 12 }),
-    ]
+    let (params, slots, insts) = wasm_f16_f32_inputs(3)
+    for op_i in [
+        BirOp.LaneSplat { dst: 6, ty: 3, src: 3 },
+        .LaneSplat { dst: 7, ty: 3, src: 4 },
+        .LaneSplat { dst: 8, ty: 3, src: 5 },
+        .LaneBinary { dst: 9, ty: 3, op, lhs: 6, rhs: 7 },
+        .LaneBinary { dst: 10, ty: 3, op, lhs: 9, rhs: 8 },
+        .Const { dst: 11, value: .Scalar { scalar: .U64, bits: 0 } },
+        .LaneGet { dst: 12, ty: 3, src: 10, index: 11, bounds: .Proved },
+        .Cast { dst: 13, src_ty: 0, dst_ty: 1, kind: .FloatExtend, src: 12 },
+    ] {
+        insts.push(ir_probe_inst(op_i))
+    }
     let f = ir_probe_fn(0, params, slots, 1, [1, 1, 1, 0, 0, 0, 3, 3, 3, 3, 3, 2, 0, 1], insts, 13)
     if export_name.len() > 0 { f.export_name = .Some(export_name.clone()) }
     m.functions.push(BirFunctionEntry { def: 0, function: f })
@@ -256,22 +243,13 @@ priv fn wasm_f16_reduce_add_wire(width: u32, target: str, sym_id: u64, export_na
     // 0: f16, 1: f32, 2: [f16; W], 3: simd<f16, W>
     m.types = [ty_scalar(.F16), ty_scalar(.F32), .Array { elem: 0, len: width }, .Simd { lane: .F16, width }]
     m.refs = [tcallee(sym_id)]
-    let params: Vec<BirParam> = Vec.new()
-    let slots: Vec<BirSlot> = Vec.new()
-    let insts: Vec<BirInst> = Vec.new()
+    let (params, slots, insts) = wasm_f16_f32_inputs(width)
     let reg_tys: Vec<u32> = Vec.new()
     let elems: Vec<u32> = Vec.new()
+    for _ in 0u32..width { reg_tys.push(1) }
     for i in 0u32..width {
-        params.push(BirParam { name: "x$i", slot: i, ty: 1, convention: .Read })
-        slots.push(BirSlot { id: i, name: "x$i", ty: 1, kind: .ParamValue })
-        insts.push(ir_probe_copy_load(i, BirPlace { root: i, projections: [] }))
-        reg_tys.push(1)
-    }
-    for i in 0u32..width {
-        let hr = width + i
-        insts.push(ir_probe_inst(.Cast { dst: hr, src_ty: 1, dst_ty: 0, kind: .FloatTrunc, src: i }))
         reg_tys.push(0)
-        elems.push(hr)
+        elems.push(width + i)
     }
     let arr_r = width * 2
     let vec_r = arr_r + 1
