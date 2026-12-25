@@ -1,0 +1,69 @@
+diff --git a/pkg/git/diff.blood b/pkg/git/diff.blood
+index 050d1d7..f783e89 100644
+--- a/pkg/git/diff.blood
++++ b/pkg/git/diff.blood
+@@ -73,6 +73,15 @@ pub fn format_file_patch(
+     context: u64,
+ ) -> std.bytes.Bytes {
+     let out: std.bytes.Bytes = std.bytes.Bytes.new()
++    // Git has no in-place patch for a change of kind (file <-> symlink <-> gitlink): it writes a
++    // deletion followed by a creation, and `git apply` refuses anything else.
++    if old_mode != 0u32 && new_mode != 0u32 && (old_mode & 0xF000u32) != (new_mode & 0xF000u32) {
++        let gone: std.bytes.Bytes = format_file_patch(path, old_mode, 0u32, old_oid, .None, old_data, b"", context)
++        let made: std.bytes.Bytes = format_file_patch(path, 0u32, new_mode, .None, new_oid, b"", new_data, context)
++        out.push_bytes(gone.view_of())
++        out.push_bytes(made.view_of())
++        return out
++    }
+     out.push_str("diff --git a/${path} b/${path}\n")
+     if old_mode == 0u32 && new_mode != 0u32 {
+         out.push_str("new file mode ${format_octal_mode(new_mode)}\n")
+diff --git a/pkg/git/git_tests.blood b/pkg/git/git_tests.blood
+index c51c928..a130255 100644
+--- a/pkg/git/git_tests.blood
++++ b/pkg/git/git_tests.blood
+@@ -469,6 +469,44 @@ test "diff_trees, diff_blobs, and format_file_patch match git diff-tree" {
+     }
+ }
+ 
++test "format_file_patch writes the bytes of git diff for every change of kind, mode and content" {
++    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
++        let tmp = std.r#test.TempDir.with_prefix("blood-git-typechange")?
++        defer std.r#test.TempDir.close_quiet(move tmp)
++        let dir = std.path.join(tmp.path(), "repo")
++        std.sys.Fs.make_dir_all(dir)?
++        let _ = git_ok(dir, ["init", "-q", "-b", "main"])?
++        let commit = "1234567890123456789012345678901234567890"
++        // Mode, content, object and tree of each state of `f`.
++        let states: Vec<(u32, str, str, str)> = []
++        for (mode, data) in [
++            (0o100644u32, "one\n"), (0o100644u32, ""), (0o100755u32, "one\ntwo\n"), (0o120000u32, "target"),
++            (0o120000u32, "one\n"), (0o160000u32, "Subproject commit ${commit}\n"),
++        ] {
++            let oid = commit.clone()
++            if mode != 0o160000u32 {
++                write_rel(dir, "data", data)?
++                oid = std.text.trim(std.text.from_utf8_lossy(git_ok(dir, ["hash-object", "-w", "data"])?.stdout))
++            }
++            let info = "${git.diff.format_octal_mode(mode)},${oid},f"
++            let _ = git_ok(dir, ["update-index", "--add", "--replace", "--cacheinfo", info])?
++            let tree = std.text.trim(std.text.from_utf8_lossy(git_ok(dir, ["write-tree"])?.stdout))
++            states.push((mode, data.clone(), oid, tree))
++        }
++        for (old_mode, old_data, old_oid, old_tree) in states {
++            for (new_mode, new_data, new_oid, new_tree) in states {
++                if old_tree == new_tree { continue }
++                let want = git_ok(dir, ["diff", "--submodule=short", "--abbrev=7", old_tree.clone(), new_tree.clone()])?.stdout
++                let got = git.diff.format_file_patch(
++                    "f", old_mode, new_mode, .Some(git.Oid.parse(old_oid)?), .Some(git.Oid.parse(new_oid)?),
++                    old_data, new_data, 3,
++                )
++                std.test.assert_eq("$old_tree $new_tree", std.text.from_utf8_lossy(got.view_of()), std.text.from_utf8_lossy(want))
++            }
++        }
++    }
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // 6. Status (staged, unstaged, racy same-size edit, untracked, .gitignore, conflicts) vs git CLI
+ // ---------------------------------------------------------------------------------------------
