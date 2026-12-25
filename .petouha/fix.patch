@@ -1,0 +1,99 @@
+diff --git a/pkg/bsqlite/storage/pager.blood b/pkg/bsqlite/storage/pager.blood
+index a708a4f..a757309 100644
+--- a/pkg/bsqlite/storage/pager.blood
++++ b/pkg/bsqlite/storage/pager.blood
+@@ -959,10 +959,8 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+         p.pool = pool_for(geometry(r.size, old.header.reserved)?, p.cache_size, p.lease.access)?
+         return
+     }
+-    if bytes == 0 {
+-        if wal_bytes != 0 { fail Error.Corrupt }
+-        return
+-    }
++    // A log beside an empty main belongs to an earlier database (see pin_files_in).
++    if bytes == 0 { return }
+     let .Some(main) = p.files.main else { fail Error.Io }
+     let head = read_head(mut p, main, 0)?
+     let h = head.header
+diff --git a/pkg/bsqlite/storage/snapshot_guard.blood b/pkg/bsqlite/storage/snapshot_guard.blood
+index a42a8af..4637123 100644
+--- a/pkg/bsqlite/storage/snapshot_guard.blood
++++ b/pkg/bsqlite/storage/snapshot_guard.blood
+@@ -48,6 +48,33 @@ priv fn pin_files_in(mut f: Files, access: Access, shared_open: bool) -> (Guard,
+     if !same_regular_file(post, pre) { fail Error.Busy }
+     let journal = regular_stat(f.journal_name)?
+     let wal = regular_stat(f.wal_name)?
++    // A main file with no bytes has nothing to recover: a journal or log that
++    // holds bytes beside it was left by a database deleted or emptied since.
++    // As in SQLite (hasHotJournal, pagerOpenWalIfPresent), a writer removes it
++    // before it creates the new database.
++    if post.len == 0 && access is .Exclusive {
++        let stale_journal = journal is .Some(j) && j.len != 0
++        let stale_wal = wal is .Some(w) && w.len != 0
++        if stale_journal || stale_wal {
++            if !lock_exclusive {
++                match guard_try_upgrade_main_exclusive(main.raw)? {
++                    .Upgraded => { held = .Exclusive }
++                    .Busy => fail Error.Busy,
++                    .Lost => fail Error.Io,
++                }
++            }
++            if guard_verify_slot(main.raw, path, .AllowAliases)?.len != 0 { fail Error.Busy }
++            if stale_journal {
++                try { std.sys.Fs.remove(f.journal_name)? } catch { e => fail io_to_err(e) }
++                journal = .None
++            }
++            if stale_wal {
++                try { std.sys.Fs.remove(f.wal_name)? } catch { e => fail io_to_err(e) }
++                wal = .None
++            }
++            sync_parent(path)?
++        }
++    }
+     let shm = regular_stat(f.shm_name)?
+     // An exclusive writer never opens an index it could not invalidate in
+     // place, so that refusal comes before any judgment of the file's identity.
+diff --git a/pkg/bsqlite/storage/undo_journal.blood b/pkg/bsqlite/storage/undo_journal.blood
+index 40c25bb..652c99c 100644
+--- a/pkg/bsqlite/storage/undo_journal.blood
++++ b/pkg/bsqlite/storage/undo_journal.blood
+@@ -371,6 +371,8 @@ priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails {
+     if length == 0 { return .None }
+     let head = std.bytes.Bytes.new()
+     let .Some(first) = uj_read_header(journal, 0, length, mut head)? else { return .None }
++    // Pages of an earlier database never come back into an empty main file.
++    if p.snap.main_bytes == 0 && first.original != 0 { return .None }
+     uj_check_geometry(p, first.size)?
+     if first.original.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
+     let original = first.original
+diff --git a/pkg/bsqlite/storage/undo_journal_tests.blood b/pkg/bsqlite/storage/undo_journal_tests.blood
+index 149e712..f1f30ac 100644
+--- a/pkg/bsqlite/storage/undo_journal_tests.blood
++++ b/pkg/bsqlite/storage/undo_journal_tests.blood
+@@ -1195,3 +1195,26 @@ test "undo journal: uj_replay_genesis retires UJ_COUNT_EOF and PriorFull zero-re
+         assert lp_exists("/pdb-journal")? && uj_same("/pdb-journal", sup.view_of())? && lp_read("/pdb")?.len() == 0
+     }
+ }
++
++test "undo an empty main never takes pages back from a journal or log left beside it" {
++    provide { std.sys.MemFs } {
++        let original = numbered_pages(12)?
++        let listed: Vec<u64> = [2, 3]
++        let journal = uj_header(2, 77, 12, 512, 512)
++        let records = uj_records(original.view_of(), 512, listed.view_of(), 77)
++        journal.push_bytes(records.view_of())
++        lp_seed("/db", b"")?
++        lp_seed("/db-journal", journal.view_of())?
++        lp_seed("/db-wal", original.view_of())?
++        // A reader sees an empty database and leaves the files alone.
++        let r = acquire("/db", .Reader, "")?
++        assert r.snap.head.extent is .Virtual
++        Pager.close(move r)
++        assert uj_same("/db-journal", journal.view_of())? && lp_exists("/db-wal")?
++        // A writer removes them, as SQLite does.
++        let w = acquire("/db", .Exclusive, "/")?
++        defer Pager.close(move w)
++        assert w.snap.head.extent is .Virtual
++        assert !lp_exists("/db-journal")? && !lp_exists("/db-wal")?
++    }
++}
