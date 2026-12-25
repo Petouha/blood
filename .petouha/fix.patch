@@ -1,0 +1,201 @@
+diff --git a/apps/bdu/README.md b/apps/bdu/README.md
+index b711f27..4586c83 100644
+--- a/apps/bdu/README.md
++++ b/apps/bdu/README.md
+@@ -90,7 +90,8 @@ A file operand names an inode directly, so `bdu f f` and `bdu a/x b/y` print the
+   last flag wins.
+ - `-s`, `-c`, `-k`, `-m`, `-b`, `-B`, `-S`, `--inodes`, and `--time` print GNU `du` line format,
+   rounding up to whole blocks; `-b` implies apparent size at block size 1, `-B SIZE` scales
+-  whatever size the row carries (`-B1` is allocated bytes, `-B1K` kibibytes, `-B1KB` kilobytes),
++  whatever size the row carries (`-B1` is allocated bytes, `-B1K` kibibytes, `-B1KB` kilobytes,
++  and a unit with no count such as `-BM` is printed after each size),
+   `-S` counts each directory's own entry plus direct non-directory files (and limits `--time` to
+   those entries) while `-c`'s `total` still covers the full subtree, `--inodes` prints raw inode
+   counts (or compact human counts with `-h`/`--si`) with hardlink deduplication unless `-l` is set,
+diff --git a/apps/bdu/du_cli_tests.blood b/apps/bdu/du_cli_tests.blood
+index cd62429..b776ce6 100644
+--- a/apps/bdu/du_cli_tests.blood
++++ b/apps/bdu/du_cli_tests.blood
+@@ -1251,4 +1251,16 @@ test "b75: -H/-L/-P last-wins, -S/--inodes/--time CLI flags, streaming gate, and
+     assert help.contains("--inodes")
+     assert help.contains("--time")
+     assert help.contains("dust-style")
+-}
+\ No newline at end of file
++}
++
++test "-B with a unit and no count repeats the unit after each size, as GNU du does" {
++    provide { std.sys.MemFs } {
++        for (unit, want) in [("M", "1M"), ("k", "98K"), ("KB", "100kB"), ("MB", "1MB"), ("GiB", "1GiB"), ("1M", "1"), ("1K", "98"), ("512", "196")] {
++            let opts = parse_args(["-B$unit", "-s", "."])?.report
++            let out = std.bytes.Bytes.new()
++            push_du_field(mut out, 100_000, opts)
++            let got = std.bytes.to_str(out.view_of()) ?? ""
++            assert got == want
++        }
++    }
++}
+diff --git a/apps/bdu/fmt.blood b/apps/bdu/fmt.blood
+index fb436e7..37b647a 100644
+--- a/apps/bdu/fmt.blood
++++ b/apps/bdu/fmt.blood
+@@ -203,6 +203,20 @@ pub fn parse_threshold(text: str, si: bool) -> Threshold fails { BadSize } {
+     Threshold.Min { bytes: parse_size_from(s, 0u64, text, si)? }
+ }
+ 
++/// The unit GNU `du -B` prints after each size, padded with zeros: `M`, `MB` or `MiB`, and `kB` for
++/// 1000. It is empty when `text` has a count (`1M`), and then the sizes are bare numbers.
++pub fn block_suffix(text: str) -> [u8; 3] {
++    let s = text.trim()
++    let none = [0u8; 3]
++    if parse_block_size(s) is .None || std.text.is_ascii_digit(s.byte(0)) { return none }
++    let unit = std.text.ascii_upper(s.byte(0))
++    match s.len {
++        1 => [unit, 0, 0],
++        2 => [if unit == 'K' { 'k' } else { unit }, 'B', 0],
++        _ => [unit, 'i', 'B'],
++    }
++}
++
+ /// GNU `du -B SIZE`'s multiplier: an optional positive decimal count (default `1`, so a bare unit
+ /// such as `K` means 1024) times an optional unit suffix — `K`/`KiB` = 1024, `KB` = 1000, and the
+ /// same pair for `M`, `G`, `T`, `P` and `E`, with a lone `B` = 1. Case is ignored like GNU `du`.
+diff --git a/apps/bdu/forest.blood b/apps/bdu/forest.blood
+index 1519e43..70910c0 100644
+--- a/apps/bdu/forest.blood
++++ b/apps/bdu/forest.blood
+@@ -30,6 +30,12 @@ pub fn push_du_size(mut out: std.bytes.Bytes, bytes: u64, block: BlockUnit, si:
+     }
+ }
+ 
++/// A size field as a report prints it: GNU `du` repeats a count-less `-B` unit after each number.
++priv fn push_du_field(mut out: std.bytes.Bytes, bytes: u64, opts: ReportOpts) {
++    push_du_size(mut out, bytes, opts.block, opts.si)
++    for b in opts.block_suffix { if b != 0 { out.push_byte(b) } }
++}
++
+ /// Bytes to whole `du` blocks, rounding up like GNU `du` (`-b` and `-B1` print exact bytes, and
+ /// an empty entry is `0` blocks, never one).
+ priv fn du_qty(bytes: u64, unit: u64) -> u64 {
+@@ -48,16 +54,16 @@ pub fn render_du_tree(t: Tree, opts: ReportOpts, with_total: bool, mut out: std.
+         let sz: u64 = t.du_bytes(opts.apparent)
+         if size_ok(sz, opts) {
+             pbuf.clear(); t.push_path_into(ROOT_ID, mut pbuf)
+-            push_du_size(mut out, sz, opts.block, opts.si); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
++            push_du_field(mut out, sz, opts); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
+         }
+-        if with_total { push_du_size(mut out, sz, opts.block, opts.si); out.push_str("\ttotal\n") }
++        if with_total { push_du_field(mut out, sz, opts); out.push_str("\ttotal\n") }
+         return
+     }
+     if opts.summarize {
+         let sz: u64 = t.du_bytes(opts.apparent)
+         if size_ok(sz, opts) {
+             pbuf.clear(); t.push_path_into(ROOT_ID, mut pbuf)
+-            push_du_size(mut out, sz, opts.block, opts.si); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
++            push_du_field(mut out, sz, opts); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
+         }
+     } else {
+         // Children-before-parent, siblings in directory (readdir) order: the same traversal
+@@ -82,10 +88,10 @@ pub fn render_du_tree(t: Tree, opts: ReportOpts, with_total: bool, mut out: std.
+             if !size_ok(sz, opts) { continue }
+             if cur != ROOT_ID && !depth_ok(depth_of(t, cur), opts.max_depth) { continue }
+             pbuf.clear(); t.push_path_into(cur, mut pbuf)
+-            push_du_size(mut out, sz, opts.block, opts.si); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
++            push_du_field(mut out, sz, opts); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
+         }
+     }
+-    if with_total { push_du_size(mut out, t.du_bytes(opts.apparent), opts.block, opts.si); out.push_str("\ttotal\n") }
++    if with_total { push_du_field(mut out, t.du_bytes(opts.apparent), opts); out.push_str("\ttotal\n") }
+ }
+ 
+ /// `du`-compatible lines for a streaming `SummaryReport` (same facts, no arena).
+@@ -95,7 +101,7 @@ pub fn render_du_summary(rep: view SummaryReport, opts: ReportOpts, with_total:
+     if !rep.root_is_dir || opts.summarize || rep.dirs.len() == 0u64 {
+         if size_ok(root_sz, opts) {
+             pbuf.clear(); push_sum_dir_path(rep, 0u32, mut pbuf)
+-            push_du_size(mut out, root_sz, opts.block, opts.si); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
++            push_du_field(mut out, root_sz, opts); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
+         }
+     } else {
+         let nd: u64 = rep.dirs.len()
+@@ -132,14 +138,14 @@ pub fn render_du_summary(rep: view SummaryReport, opts: ReportOpts, with_total:
+                 if d.present && (tk == 0u64 || depth_ok(d.depth.to_u64(), opts.max_depth)) {
+                     let sz: u64 = if opts.apparent { d.asize } else { d.dsize }
+                     if size_ok(sz, opts) {
+-                        push_du_size(mut out, sz, opts.block, opts.si); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
++                        push_du_field(mut out, sz, opts); out.push_byte(9u8); out.push_bytes(pbuf.view_of()); out.push_byte(10u8)
+                     }
+                 }
+             }
+             pbuf.truncate(f.prev_len.to_u64())
+         }
+     }
+-    if with_total { push_du_size(mut out, root_sz, opts.block, opts.si); out.push_str("\ttotal\n") }
++    if with_total { push_du_field(mut out, root_sz, opts); out.push_str("\ttotal\n") }
+ }
+ 
+ priv fn seen_with_pending_has(seen: [HlKey], pending: Set<HlKey>, key: HlKey) -> bool {
+@@ -293,5 +299,5 @@ pub fn render_forest_json(f: Forest, opts: ReportOpts, mut out: std.bytes.Bytes)
+ 
+ pub fn render_forest_du(f: Forest, opts: ReportOpts, mut out: std.bytes.Bytes) {
+     for i in 0..f.trees.len() { render_du_tree(f.trees[i], opts, false, mut out) }
+-    if opts.total { push_du_size(mut out, f.total_bytes(opts.apparent), opts.block, opts.si); out.push_str("\ttotal\n") }
++    if opts.total { push_du_field(mut out, f.total_bytes(opts.apparent), opts); out.push_str("\ttotal\n") }
+ }
+diff --git a/apps/bdu/main.blood b/apps/bdu/main.blood
+index a7173ae..4dee39f 100644
+--- a/apps/bdu/main.blood
++++ b/apps/bdu/main.blood
+@@ -272,7 +272,7 @@ pub fn parse_raw_args(raw_args: [std.bytes.Bytes]) -> AppOpts fails { Fault, Bad
+     let report: ReportOpts = ReportOpts {
+         top: c.top, max_depth: c.max_depth, min_bytes: eff_min, max_bytes, apparent: c.apparent || c.block_bytes, by_ext: c.by_ext,
+         flat: c.flat, tree_view: c.tree, paths_only: c.paths_only || c.print0, nul_delim: c.print0, si: c.si, scan_ms: 0u64,
+-        sort, summarize: c.summarize, total: c.total, block,
++        sort, summarize: c.summarize, total: c.total, block, block_suffix: block_suffix(c.block_size ?? ""),
+         separate_dirs: c.separate_dirs, inodes: c.inodes, show_time: c.time,
+     }
+     let mode: OutputMode = resolve_output_mode(c, true, paths.len())
+@@ -661,13 +661,13 @@ priv fn emit_fast_du_sum(res: FastSumResult, report: ReportOpts) -> u8 needs { s
+     if res.diags.len() > 0u64 { emit_scan_diags(res.diags) }
+     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(res.clean_raw.len() + 64u64)
+     if size_ok(res.total, report) {
+-        push_du_size(mut out, res.total, report.block, report.si)
++        push_du_field(mut out, res.total, report)
+         out.push_byte(9u8)
+         out.push_bytes(res.clean_raw.view_of())
+         out.push_byte(10u8)
+     }
+     if report.total {
+-        push_du_size(mut out, res.total, report.block, report.si)
++        push_du_field(mut out, res.total, report)
+         out.push_str("\ttotal\n")
+     }
+     if write_stdout_or_fail(out.view_of())? is .Some(code) { return code }
+diff --git a/apps/bdu/report.blood b/apps/bdu/report.blood
+index 2d1e8bf..92120c6 100644
+--- a/apps/bdu/report.blood
++++ b/apps/bdu/report.blood
+@@ -32,11 +32,11 @@ pub struct ReportOpts {
+     top: Option<u64>, max_depth: Option<u64>, min_bytes: u64, max_bytes: Option<u64> = .None,
+     apparent: bool, by_ext: bool, flat: bool, tree_view: bool,
+     paths_only: bool, nul_delim: bool, si: bool, scan_ms: u64,
+-    sort: SortKey = SortKey.Size, summarize: bool = false, total: bool = false, skip_hl_dups: bool = false, block: BlockUnit = BlockUnit.KiB,
++    sort: SortKey = SortKey.Size, summarize: bool = false, total: bool = false, skip_hl_dups: bool = false, block: BlockUnit = BlockUnit.KiB, block_suffix: [u8; 3] = [0u8; 3],
+     separate_dirs: bool = false, inodes: bool = false, show_time: bool = false,
+ }
+ pub fn ReportOpts.default() -> ReportOpts {
+-    ReportOpts { top: .None, max_depth: .None, min_bytes: 0u64, max_bytes: .None, apparent: false, by_ext: false, flat: false, tree_view: false, paths_only: false, nul_delim: false, si: false, scan_ms: 0u64, sort: SortKey.Size, summarize: false, total: false, block: BlockUnit.KiB, separate_dirs: false, inodes: false, show_time: false }
++    ReportOpts { top: .None, max_depth: .None, min_bytes: 0u64, max_bytes: .None, apparent: false, by_ext: false, flat: false, tree_view: false, paths_only: false, nul_delim: false, si: false, scan_ms: 0u64, sort: SortKey.Size, summarize: false, total: false, block: BlockUnit.KiB, block_suffix: [0u8; 3], separate_dirs: false, inodes: false, show_time: false }
+ }
+ 
+ pub struct ExtStat { ext: str, bytes: u64, count: u64 }
+@@ -1190,7 +1190,7 @@ priv fn push_du_metric(mut out: std.bytes.Bytes, val: u64, opts: ReportOpts) {
+             _ => out.push_u64(val),
+         }
+     } else {
+-        push_du_size(mut out, val, opts.block, opts.si)
++        push_du_field(mut out, val, opts)
+     }
+ }
+ 
