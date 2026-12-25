@@ -1,0 +1,89 @@
+diff --git a/pkg/bsqlite/schema.blood b/pkg/bsqlite/schema.blood
+index a5cc78f..bd916f1 100644
+--- a/pkg/bsqlite/schema.blood
++++ b/pkg/bsqlite/schema.blood
+@@ -290,7 +290,8 @@ priv fn parse_column_def(b: [u8], from: u64, to: u64, mut desc: bool) -> Option<
+     let at: u64 = tok_after(first)
+     while at < to {
+         let t: Token = lex_at(b, at)
+-        if tok_after(t) > to { break }
++        // A trailing comment lexes as the end of the text.
++        if tok_after(t) > to || (t.kind == TK_END && t.off >= to) { break }
+         if t.kind == TK_BAD || t.kind == TK_END { return .None }
+         at = tok_after(t)
+         if is_constraint_start(b, t) { in_decl = false }
+diff --git a/pkg/bsqlite/schema/alter.blood b/pkg/bsqlite/schema/alter.blood
+index 0992b55..ef31a31 100644
+--- a/pkg/bsqlite/schema/alter.blood
++++ b/pkg/bsqlite/schema/alter.blood
+@@ -45,12 +45,38 @@ priv fn alter_column(t: Table, mut d: Ddl) -> ColumnId fails { Error } {
+     ColumnId { raw: i.to_u32() }
+ }
+ 
++/// Text that ALTER splices into the stored `CREATE`: a trailing `--` comment
++/// would comment out what follows it, so it is dropped; `/* */` stays.
++priv fn alter_slice(b: [u8], from: u64, to: u64) -> str fails { Error } {
++    let keep = from
++    loop {
++        let t = lex_at(b, keep)
++        if t.kind == TK_END || t.off >= to { break }
++        keep = tok_after(t)
++    }
++    let at = keep
++    while at + 1 < to {
++        if b[at] == '/' && b[at + 1] == '*' {
++            at += 2
++            while at + 1 < to && !(b[at] == '*' && b[at + 1] == '/') { at += 1 }
++            if at + 1 >= to { break }
++            at += 2
++            keep = at
++        } else if b[at] == '-' && b[at + 1] == '-' {
++            while at < to && b[at] != '\n' { at += 1 }
++        } else {
++            at += 1
++        }
++    }
++    ddl_slice(b, from, keep)?
++}
++
+ priv fn alter_body(mut d: Ddl) -> str fails { Error } {
+     let from = d.peek().off
+     let end = sql_extent(d.b, from)?.end
+     if from >= end { fail Error.Sql { at: from } }
+     d.at = end
+-    ddl_slice(d.b, from, end)?
++    alter_slice(d.b, from, end)?
+ }
+ 
+ priv fn alter_op(t: Table, mut d: Ddl, mut suffix: str, mut quoted: bool) -> AlterOp fails { Error } {
+@@ -77,7 +103,7 @@ priv fn alter_op(t: Table, mut d: Ddl, mut suffix: str, mut quoted: bool) -> Alt
+         d.expect("NULL")?
+         if !add { return .DropNotNull(col) }
+         ddl_conflict(mut d, d.b.len)?
+-        suffix = ddl_slice(d.b, start, sql_extent(d.b, start)?.end)?
++        suffix = alter_slice(d.b, start, sql_extent(d.b, start)?.end)?
+         return .SetNotNull(col)
+     }
+     if d.accept("RENAME") {
+diff --git a/pkg/bsqlite/schema/alter_tests.blood b/pkg/bsqlite/schema/alter_tests.blood
+index ec2aaf0..8af2d1d 100644
+--- a/pkg/bsqlite/schema/alter_tests.blood
++++ b/pkg/bsqlite/schema/alter_tests.blood
+@@ -33,6 +33,17 @@ test "ADD COLUMN keeps old records short, applies affinity and invalidates prepa
+     }
+ }
+ 
++test "ALTER accepts trailing comments, keeping only the block ones" {
++    provide { std.sys.MemFs } {
++        let db = Database.open_writer("/db", "")?
++        defer Database.close(move db)
++        let _ = db.exec("CREATE TABLE t(a);ALTER TABLE t ADD b /* one */;ALTER TABLE t ADD c -- two\n;ALTER TABLE t ADD d DEFAULT '--' /* three */ -- four")?
++        let _ = db.exec("ALTER TABLE t ADD CHECK(a>0) -- five\n;ALTER TABLE t ALTER a SET NOT NULL -- six")?
++        let rows = db.query("SELECT sql FROM sqlite_schema")?
++        assert text_is(rows.rows[0].vals[0], b"CREATE TABLE t(a NOT NULL, b /* one */, c, d DEFAULT '--' /* three */, CHECK(a>0))")
++    }
++}
++
+ test "ADD COLUMN empty exceptions and existing row validation never commit partial edits" {
+     provide { std.sys.MemFs } {
+         let db = Database.open_writer("/db", "")?
