@@ -125,9 +125,9 @@ priv fn wasm_f16_scalar_wire(kind: WasmF16ScalarCase, target: str, sym_id: u64, 
     m.refs = [tcallee(sym_id)]
     let f = match kind {
         .F64ToF16Bits => {
-            let params = [BirParam { name: "x", slot: 0, ty: 2, convention: .Read }]
-            let slots = [BirSlot { id: 0, name: "x", ty: 2, kind: .ParamValue }]
-            let insts = [
+            let params: Vec<BirParam> = [BirParam { name: "x", slot: 0, ty: 2, convention: .Read }]
+            let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "x", ty: 2, kind: .ParamValue }]
+            let insts: Vec<BirInst> = [
                 ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
                 ir_probe_inst(.Cast { dst: 1, src_ty: 2, dst_ty: 0, kind: .FloatTrunc, src: 0 }),
                 ir_probe_inst(.Cast { dst: 2, src_ty: 0, dst_ty: 3, kind: .Bitcast, src: 1 }),
@@ -135,11 +135,11 @@ priv fn wasm_f16_scalar_wire(kind: WasmF16ScalarCase, target: str, sym_id: u64, 
             ir_probe_fn(0, params, slots, 3, [2, 0, 3], insts, 2)
         }
         .Div2 | .Rem2 | .RoundsAway | .WidenF64Add => {
-            let params = [
+            let params: Vec<BirParam> = [
                 BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
                 BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
             ]
-            let slots = [
+            let slots: Vec<BirSlot> = [
                 BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
                 BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
             ]
@@ -173,12 +173,12 @@ priv fn wasm_f16_scalar_wire(kind: WasmF16ScalarCase, target: str, sym_id: u64, 
             }
         }
         .Sum3 | .Sub3 | .Mul3 | .SumBits | .WidenF32Add => {
-            let params = [
+            let params: Vec<BirParam> = [
                 BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
                 BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
                 BirParam { name: "c", slot: 2, ty: 1, convention: .Read },
             ]
-            let slots = [
+            let slots: Vec<BirSlot> = [
                 BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
                 BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
                 BirSlot { id: 2, name: "c", ty: 1, kind: .ParamValue },
@@ -228,7 +228,7 @@ priv fn wasm_f16_scalar_wire(kind: WasmF16ScalarCase, target: str, sym_id: u64, 
             }
         }
     }
-    f.export_name = .Some(export_name.clone())
+    if export_name.len() > 0 { f.export_name = .Some(export_name.clone()) }
     m.functions.push(BirFunctionEntry { def: 0, function: f })
     BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
 }
@@ -238,17 +238,17 @@ priv fn wasm_f16_vec_binop_wire(op: BirBinOp, width: u32, target: str, sym_id: u
     // 0: f16, 1: f32, 2: u64, 3: simd<f16, W>
     m.types = [ty_scalar(.F16), ty_scalar(.F32), ty_scalar(.U64), .Simd { lane: .F16, width }]
     m.refs = [tcallee(sym_id)]
-    let params = [
+    let params: Vec<BirParam> = [
         BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
         BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
         BirParam { name: "c", slot: 2, ty: 1, convention: .Read },
     ]
-    let slots = [
+    let slots: Vec<BirSlot> = [
         BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
         BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
         BirSlot { id: 2, name: "c", ty: 1, kind: .ParamValue },
     ]
-    let insts = [
+    let insts: Vec<BirInst> = [
         ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
         ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
         ir_probe_copy_load(2, BirPlace { root: 2, projections: [] }),
@@ -265,7 +265,7 @@ priv fn wasm_f16_vec_binop_wire(op: BirBinOp, width: u32, target: str, sym_id: u
         ir_probe_inst(.Cast { dst: 13, src_ty: 0, dst_ty: 1, kind: .FloatExtend, src: 12 }),
     ]
     let f = ir_probe_fn(0, params, slots, 1, [1, 1, 1, 0, 0, 0, 3, 3, 3, 3, 3, 2, 0, 1], insts, 13)
-    f.export_name = .Some(export_name.clone())
+    if export_name.len() > 0 { f.export_name = .Some(export_name.clone()) }
     m.functions.push(BirFunctionEntry { def: 0, function: f })
     BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
 }
@@ -297,12 +297,12 @@ priv fn wasm_f16_reduce_add_wire(width: u32, target: str, sym_id: u64, export_na
     let sum_r = arr_r + 2
     let out_r = arr_r + 3
     insts.push(ir_probe_inst(.MakeTuple { dst: arr_r, ty: 2, elems }))
-    insts.push(ir_probe_inst(.Copy { dst: vec_r, src: arr_r }))
+    insts.push(BirInst { origin: .None, op: .Copy { dst: vec_r, src: arr_r }, body_start: 0, body_len: 0, ownership: .Some(.CopyReg { dst: vec_r, src: .Inspect { reg: arr_r } }) })
     insts.push(ir_probe_inst(.LaneOp { dst: .Some(sum_r), ty: 3, kind: .ReduceAdd, args: [vec_r], place: .None, bounds: .Proved }))
     insts.push(ir_probe_inst(.Cast { dst: out_r, src_ty: 0, dst_ty: 1, kind: .FloatExtend, src: sum_r }))
     reg_tys.push(2); reg_tys.push(3); reg_tys.push(0); reg_tys.push(1)
     let f = ir_probe_fn(0, params, slots, 1, reg_tys, insts, out_r)
-    f.export_name = .Some(export_name.clone())
+    if export_name.len() > 0 { f.export_name = .Some(export_name.clone()) }
     m.functions.push(BirFunctionEntry { def: 0, function: f })
     BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
 }
@@ -312,19 +312,19 @@ priv fn wasm_f16_slice_add_wire(width: u32, target: str, sym_id: u64) -> BirWire
     // 0: f16, 1: u64, 2: [f16], 3: simd<f16, W>, 4: ()
     m.types = [ty_scalar(.F16), ty_scalar(.U64), .Slice { elem: 0 }, .Simd { lane: .F16, width }, .Unit]
     m.refs = [tcallee(sym_id)]
-    let params = [
+    let params: Vec<BirParam> = [
         BirParam { name: "a", slot: 0, ty: 2, convention: .Read },
         BirParam { name: "b", slot: 1, ty: 2, convention: .Read },
         BirParam { name: "dst", slot: 2, ty: 2, convention: .Inout },
         BirParam { name: "at", slot: 3, ty: 1, convention: .Read },
     ]
-    let slots = [
+    let slots: Vec<BirSlot> = [
         BirSlot { id: 0, name: "a", ty: 2, kind: .ParamValue },
         BirSlot { id: 1, name: "b", ty: 2, kind: .ParamValue },
         BirSlot { id: 2, name: "dst", ty: 2, kind: .ParamBorrow },
         BirSlot { id: 3, name: "at", ty: 1, kind: .ParamValue },
     ]
-    let insts = [
+    let insts: Vec<BirInst> = [
         ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
         ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
         ir_probe_copy_load(2, BirPlace { root: 3, projections: [] }),
@@ -408,7 +408,7 @@ test "wasm32 rounds f16 arithmetic, reduce_add, and narrowing casts via runtime 
     }
 
     // `monotonic_contracts` still canonicalizes NaN after rounding on wasm32.
-    let mc_wires = [
+    let mc_wires: Vec<BirWire> = [
         wasm_f16_scalar_wire(.Sum3, "wasm32-unknown-unknown", sid, "mc_sum"),
         wasm_f16_scalar_wire(.F64ToF16Bits, "wasm32-unknown-unknown", sid + 1, "mc_d2h"),
         wasm_f16_vec_binop_wire(.FloatAdd, 4, "wasm32-unknown-unknown", sid + 2, "mc_vadd"),
@@ -462,13 +462,13 @@ test "wasm32 rounds f16 arithmetic, reduce_add, and narrowing casts via runtime 
         // Assembly checks: every rounding step survives -O3 (including on LLVM 21 when installed),
         // and slice-loaded f16x8 vector addition never triggers `i64.load16_u`.
         for (triple, ttag) in [("wasm32-unknown-unknown", "wasm"), ("wasm32-wasip1", "wasi")] {
-            let sum_ir = emit_fn_unit(ir_probe_unit(wasm_f16_scalar_wire(.Sum3, triple, sid, "sum3"), [])?)?
+            let sum_ir = emit_fn_unit(ir_probe_unit(wasm_f16_scalar_wire(.Sum3, triple, sid, ""), [])?)?
             sid += 1
             assert std.text.count(sum_ir, "declare i32 @__truncsfhf2(") == 1
-            let dadd_ir = emit_fn_unit(ir_probe_unit(wasm_f16_scalar_wire(.WidenF64Add, triple, sid, "widen_f64_add"), [])?)?
+            let dadd_ir = emit_fn_unit(ir_probe_unit(wasm_f16_scalar_wire(.WidenF64Add, triple, sid, ""), [])?)?
             sid += 1
             assert std.text.count(dadd_ir, "declare i32 @__truncdfhf2(") == 1
-            let red_ir = emit_fn_unit(ir_probe_unit(wasm_f16_reduce_add_wire(4, triple, sid, "reduce_add_f16x4"), [])?)?
+            let red_ir = emit_fn_unit(ir_probe_unit(wasm_f16_reduce_add_wire(4, triple, sid, ""), [])?)?
             sid += 1
             let sl_u = ir_probe_unit(wasm_f16_slice_add_wire(8, triple, sid), [])?
             sl_u.simd_isa = .WasmSimd128
@@ -480,10 +480,10 @@ test "wasm32 rounds f16 arithmetic, reduce_add, and narrowing casts via runtime 
                 let dadd_asm = simd_compile_asm(tc_cc, "f16_dadd_${ttag}_${tc_tag}", triple, ["-O3", "-msimd128"], dadd_ir)?
                 assert dadd_asm.contains("\tcall\t__truncdfhf2\n")
                 let red_asm = simd_compile_asm(tc_cc, "f16_red_${ttag}_${tc_tag}", triple, ["-O3", "-msimd128"], red_ir)?
-                assert std.text.count(red_asm, "\tcall\t__truncsfhf2\n") >= 7
+                assert std.text.count(red_asm, "\tcall\t__truncsfhf2\n") == 7
                 assert !red_asm.contains("i64.load16_u")
                 for sflag in ["-msimd128", "-mno-simd128"] {
-                    let sl_asm = simd_compile_asm(tc_cc, "f16_sl8_${ttag}_${tc_tag}", triple, ["-O3", sflag], sl_ir)?
+                    let sl_asm = simd_compile_asm(tc_cc, "f16_sl8_${ttag}_${tc_tag}", triple, ["-O3", sflag.clone()], sl_ir)?
                     assert std.text.count(sl_asm, "\tcall\t__truncsfhf2\n") == 8
                     assert !sl_asm.contains("i64.load16_u")
                 }
