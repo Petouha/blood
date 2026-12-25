@@ -1,0 +1,54 @@
+diff --git a/pkg/http/h1/fetch.blood b/pkg/http/h1/fetch.blood
+index 8107e32..90733d4 100644
+--- a/pkg/http/h1/fetch.blood
++++ b/pkg/http/h1/fetch.blood
+@@ -1036,20 +1036,23 @@ priv fn fetch_remaining_dialable(addrs: Vec<str>, from: u64) -> u64 {
+     count
+ }
+ 
+-/// Divides the remaining time in `(now_ns, deadline)` evenly across `remaining_addrs` (`>= 1`)
+-/// so an unresponsive earlier address cannot consume the whole connect budget. Returns
+-/// `deadline` when `now_ns >= deadline` or `remaining_addrs <= 1`, gives at least `1` ns when
+-/// `0 < rem < remaining_addrs`, never exceeds `deadline`, and never overflows or underflows `u64`.
++/// The least one connect attempt gets while there is time: a slow network needs hundreds of
++/// milliseconds, however many addresses the host has. Linux resends a lost `SYN` after one second.
++priv const CONNECT_ATTEMPT_MIN_NS: u64 = 1_000_000_000
++
++/// Until when to try the next address of `remaining_addrs` (`>= 1`), so that one that does not answer
++/// cannot take all the time in `(now_ns, deadline)`. An attempt gets an equal share, or
++/// [[CONNECT_ATTEMPT_MIN_NS]] if that is longer, but never more than half of the time while another
++/// address is left. Returns `deadline` when `now_ns >= deadline` or `remaining_addrs <= 1`, gives at
++/// least `1` ns when time is left, never exceeds `deadline`, and never overflows or underflows `u64`.
+ priv fn fetch_split_deadline(now_ns: u64, deadline: u64, remaining_addrs: u64) -> u64 {
+     if now_ns >= deadline || remaining_addrs <= 1u64 { return deadline }
+     let rem: u64 = deadline - now_ns
+-    let share: u64 = rem / remaining_addrs
+-    let budget: u64 = if share == 0u64 { 1u64 } else { share }
+-    deadline - (rem - budget)
++    let least: u64 = std.num.min(CONNECT_ATTEMPT_MIN_NS, rem / 2)
++    now_ns + std.num.max(std.num.max(rem / remaining_addrs, least), 1)
+ }
+ 
+-/// Divides the remaining wall-clock time before `deadline` evenly across `remaining_addrs`
+-/// (`>= 1`) so an unresponsive earlier address cannot consume the whole connect budget.
++/// [[fetch_split_deadline]] from the current time.
+ /// Never returns a deadline past `deadline` or overflows `u64`.
+ priv fn fetch_attempt_deadline(deadline: u64, remaining_addrs: u64) -> u64 needs { std.sys.Clock } fails { http.FetchError } {
+     let rem: u64 = fetch_remaining(deadline)?
+diff --git a/pkg/http/outbound_reactor_tests.blood b/pkg/http/outbound_reactor_tests.blood
+index 44a18f6..fe31836 100644
+--- a/pkg/http/outbound_reactor_tests.blood
++++ b/pkg/http/outbound_reactor_tests.blood
+@@ -3619,6 +3619,12 @@ test "fetch_split_deadline splits remaining time safely across addresses" {
+     assert fetch_split_deadline(10u64, 12u64, 4u64) == 11u64
+     assert fetch_split_deadline(0u64, std.u64.MAX, 2u64) == std.u64.MAX / 2u64
+     assert fetch_split_deadline(std.u64.MAX - 10u64, std.u64.MAX, 2u64) == std.u64.MAX - 5u64
++
++    // However many addresses are left, one gets a second, but never more than half of what remains.
++    let s: u64 = 1_000_000_000
++    assert fetch_split_deadline(5 * s, 8 * s, 8) == 6 * s
++    assert fetch_split_deadline(0, 30 * s, 3) == 10 * s
++    assert fetch_split_deadline(0, s, 8) == s / 2
+ }
+ 
+ test "ClientReactorCore splits connect deadline across addresses and fails over when first hangs" {
