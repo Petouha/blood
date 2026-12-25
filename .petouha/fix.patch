@@ -1,0 +1,187 @@
+diff --git a/pkg/bsqlite/storage/undo_journal.blood b/pkg/bsqlite/storage/undo_journal.blood
+index 40c25bb..e2fd2e1 100644
+--- a/pkg/bsqlite/storage/undo_journal.blood
++++ b/pkg/bsqlite/storage/undo_journal.blood
+@@ -227,6 +227,22 @@ priv fn uj_segment_count(s: Segment, length: u64) -> u64 fails { Error } {
+     n
+ }
+ 
++/// Records of a segment whose header holds no count (synchronous=OFF): SQLite's
++/// pager_playback stops at the first one that is cut short or whose checksum
++/// does not fit this header's nonce, such as one an older transaction left.
++priv fn uj_uncounted_records(file: FileRef, s: Segment, length: u64, mut scratch: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
++    let head = uj_head_size(s)
++    if s.start > length || head > length - s.start { fail Error.Truncated }
++    let stride = s.size + 8
++    let fit = (length - s.start - head) / stride
++    for i in 0..fit {
++        read_slot(file, s.start + head + i * stride, stride, mut scratch)?
++        let sum = be32(scratch.view_of(), s.size + 4)?
++        if journal_sum(s.nonce, scratch.view_range(4, 4 + s.size)) != sum { return i }
++    }
++    fit
++}
++
+ /// The aligned start of the segment that would follow n records, or .None when
+ /// that offset cannot be represented.
+ priv fn uj_next_segment(s: Segment, n: u64) -> Option<u64> {
+@@ -320,6 +336,16 @@ priv fn uj_check_geometry(p: Pager, size: u64) needs { std.sys.Fs } fails { Erro
+ @derive(Copy)
+ priv struct UjChain { priv total: u64, priv end: u64, priv segments: u64, priv layout: (u64, u64, u64) }
+ 
++/// The header of a further segment, or .None where the magic is missing.
++/// SQLite's readJournalHdr ends the journal there too: PERSIST writes over the
++/// start of a longer journal, so any old bytes can follow the last segment.
++priv fn uj_later_header(file: FileRef, at: u64, length: u64, mut dst: std.bytes.Bytes) -> Option<Segment> needs { std.sys.Fs } fails { Error } {
++    if at >= length || length - at < 8 { return .None }
++    read_slot(file, at, 8, mut dst)?
++    if !dst.view_of().eq(UJ_JOURNAL_MAGIC[0..8]) { return .None }
++    uj_read_header(file, at, length, mut dst)?
++}
++
+ /// Walk and validate every segment header of one journal chain, starting from
+ /// the already-parsed first segment. zero_only selects genesis semantics: the
+ /// mismatch code is Busy and every segment must hold zero records.
+@@ -348,14 +374,16 @@ priv fn uj_scan_chain(journal: FileRef, length: u64, first: Segment, zero_only:
+         let .Some(s) = cur else { break }
+         if segments > 0 && (tagged || !(s.form is .Stock)) { fail bad }
+         if s.size != first.size || s.sector != first.sector || s.original != first.original { fail bad }
+-        let n = uj_segment_count(s, length)?
++        let counted = s.count != UJ_COUNT_EOF
++        // The journal of a database that had no pages yet lists none, so nothing may follow its header.
++        let n = if counted || s.original == 0 { uj_segment_count(s, length)? } else { uj_uncounted_records(journal, s, length, mut head)? }
+         if zero_only && n != 0 { fail bad }
+         total += n
+         if total > UJ_COUNT_EOF.to_u64() - 1 { fail Error.ResourceLimit }
+         let .Some(after) = uj_next_segment(s, n) else { fail bad }
+         end = s.start + uj_head_size(s) + n * stride
+         segments += 1
+-        cur = uj_read_header(journal, after, length, mut head)?
++        cur = if counted { uj_later_header(journal, after, length, mut head)? } else { .None }
+     }
+     if segments == 0 { fail bad }
+     UjChain { total, end, segments, layout }
+@@ -363,8 +391,8 @@ priv fn uj_scan_chain(journal: FileRef, length: u64, first: Segment, zero_only:
+ 
+ /// Validate a hot journal completely before exposing a single preimage.
+ /// An empty journal slot is not hot; a recognized unarmed prefix is inert.
+-/// Every byte after the first header is either another checked segment or
+-/// an inert end; nothing else is skipped (P09).
++/// Every byte up to the end of the last segment is checked; what an older,
++/// longer journal left after it is not part of this one (P09).
+ priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails { Error } {
+     let .Some(journal) = p.files.journal else { return .None }
+     let length = slot_len(p.files.journal)?
+@@ -397,8 +425,8 @@ priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails {
+     let at = 0u64
+     let seen = 0u64
+     loop {
+-        let .Some(s) = uj_read_header(journal, at, length, mut head)? else { break }
+-        let n = uj_segment_count(s, length)?
++        let .Some(s) = uj_read_header(journal, at, end, mut head)? else { break }
++        let n = uj_segment_count(s, end)?
+         let head_size = uj_head_size(s)
+         for i in 0..n {
+             let off = s.start + head_size + i * stride
+@@ -555,7 +583,6 @@ priv fn uj_replay_hot(mut p: Pager, r: Recovery) needs { std.sys.Fs } fails { Er
+     let .Some(journal) = p.files.journal else { fail Error.Io }
+     let .Some(main) = p.files.main else { fail Error.Io }
+     errdefer { p.phase = .Poisoned }
+-    let length = slot_len(p.files.journal)?
+     let scratch = std.bytes.Bytes.new()
+     let page = std.bytes.Bytes.new()
+     let one: Option<u64> = .None
+@@ -573,12 +600,12 @@ priv fn uj_replay_hot(mut p: Pager, r: Recovery) needs { std.sys.Fs } fails { Er
+             }
+         }
+         .Replay(_) => {
+-            let first = uj_first_segment(journal, length)?
++            let first = uj_first_segment(journal, r.bytes)?
+             let cur = uj_cursor_open()
+             // Every record in journal order: a repeated page ends on its last
+             // record, exactly as the indexed map's last offset does.
+             loop {
+-                let .Some((pg, off)) = uj_next_record(journal, length, mut cur, first, mut scratch)? else { break }
++                let .Some((pg, off)) = uj_next_record(journal, r.bytes, mut cur, first, mut scratch)? else { break }
+                 if pg == 1 {
+                     one = .Some(off)
+                 } else {
+diff --git a/pkg/bsqlite/storage/undo_journal_tests.blood b/pkg/bsqlite/storage/undo_journal_tests.blood
+index 149e712..29a9cdd 100644
+--- a/pkg/bsqlite/storage/undo_journal_tests.blood
++++ b/pkg/bsqlite/storage/undo_journal_tests.blood
+@@ -592,7 +592,7 @@ test "undo P1-1 stock PERSIST zeroed headers are inert and the next commit repla
+     }
+ }
+ 
+-test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and foreign tails fail closed" {
++test "undo P0-2 a super-journal footer and a corrupt or torn armed segment 2 fail closed" {
+     provide { std.sys.MemFs } {
+         let original = numbered_pages(12)?
+         let damaged = original.clone()
+@@ -626,12 +626,9 @@ test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and fo
+         torn.push_bytes(base.view_of())
+         let h3 = uj_header(1, 78, 12, 512, 512)
+         torn.push_bytes(h3.view_range(0, 20))
+-        let foreign = std.bytes.Bytes.new()
+-        foreign.push_bytes(base.view_of())
+-        foreign.push_bytes(b"garbage!garbage!garbage!garbage!")
+         let cases: Vec<(std.bytes.Bytes, str)> = [
+             (sj, "Unsupported"), (bare, "Unsupported"), (corrupt, "Corrupt"),
+-            (torn, "Truncated"), (foreign, "Unsupported"),
++            (torn, "Truncated"),
+         ]
+         for c in cases {
+             lp_seed("/db", damaged.view_of())?
+@@ -654,6 +651,51 @@ test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and fo
+     }
+ }
+ 
++test "undo a stock journal written over a longer one ends where SQLite's playback ends" {
++    provide { std.sys.MemFs } {
++        let original = numbered_pages(12)?
++        let damaged = original.clone()
++        for i in 512..1536 { damaged[i] = 0xee }
++        let listed: Vec<u64> = [2, 3]
++        let records = uj_records(original.view_of(), 512, listed.view_of(), 77)
++        // What an older transaction left: page 4 as it was then, under another nonce.
++        let stale = std.bytes.Bytes.new()
++        let old_page = std.bytes.Bytes.zeroed(512)
++        for i in 0..512 { old_page.set(i, 0x33) }
++        for _ in 0..4 {
++            let r = uj_record(4, old_page.view_of(), 55)
++            stale.push_bytes(r.view_of())
++        }
++        // The next sector boundary is 496 bytes into the tail. An old page can hold zeros there too.
++        let zeros = stale.clone()
++        for i in 496..504 { zeros.set(i, 0) }
++        for count in [2u32, UJ_COUNT_EOF] {
++            for tail in [stale.view_of(), zeros.view_of(), stale.view_range(0, 300), stale.view_range(0, 500)] {
++                let j = uj_header(count, 77, 12, 512, 512)
++                j.push_bytes(records.view_of())
++                j.push_bytes(tail)
++                // A cap of one entry reads through the journal instead of an index.
++                for cap in [32768u32, 1] {
++                    lp_seed("/db", damaged.view_of())?
++                    lp_seed("/db-journal", j.view_of())?
++                    let p = da_open_capped("/db", cap)?
++                    defer Pager.close(move p)
++                    assert lp_is(mut p, 2, 0, b"\x00\x00\x00\x02")? && lp_is(mut p, 4, 0, b"\x00\x00\x00\x04")?
++                    restore_hot(mut p)?
++                    assert uj_same("/db", original.view_of())? && !lp_exists("/db-journal")?
++                }
++            }
++        }
++        // A record the header counts was synced before it, so a bad one is damage.
++        let bad = uj_header(3, 77, 12, 512, 512)
++        bad.push_bytes(records.view_of())
++        bad.push_bytes(stale.view_of())
++        lp_seed("/db", damaged.view_of())?
++        lp_seed("/db-journal", bad.view_of())?
++        assert uj_refused("/db", "Corrupt") && uj_same("/db", damaged.view_of())?
++    }
++}
++
+ test "undo P0-2 P09 a short main needs every missing original page in the journal, never zero fill" {
+     provide { std.sys.MemFs } {
+         // Regression reproducer: 263 pages of 512 bytes, page 263 ends in 0xab,
