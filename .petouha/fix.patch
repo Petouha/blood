@@ -1,0 +1,161 @@
+diff --git a/pkg/http/client/layers.blood b/pkg/http/client/layers.blood
+index dc6a8b2..00a7d05 100644
+--- a/pkg/http/client/layers.blood
++++ b/pkg/http/client/layers.blood
+@@ -1113,7 +1113,8 @@ priv fn client_execute_all_retrying(
+ /// `RequestError.Timeout { phase: TimeoutPhase.Total }`). Returns the winning [[OpenedResponse]]
+ /// without buffering; mid-body `read_body` errors are not retried. Each `open` call receives its
+ /// own deadline budget (when provided to the left of [[Client.Redirects]], as shown in the
+-/// module example, each redirect hop gets a fresh budget).
++/// module example, each redirect hop gets a fresh budget). Once the scope is cancelled, `open` sends
++/// nothing more and fails with `Cancelled`.
+ ///
+ /// `execute_all` gives the whole batch one budget: it sends every request once, then resends the
+ /// ones that failed in groups as their own backoff comes due. A retry that could not start before the
+@@ -1146,6 +1147,7 @@ pub layer http.Client.Retry(move config: RetryConfig): Client needs { Client, st
+         let rng: std.rand.Rng = std.rand.seeded(config.seed)
+         let can_retry: bool = client_retry_permitted(req, config.retry_non_idempotent)
+         loop {
++            client_fetch_check_cancel(req.method, req.url)?
+             let outcome = try client_open_capped(req, abs_deadline)
+             match move outcome {
+                 .Ok(opened) => {
+diff --git a/pkg/http/client/retry.blood b/pkg/http/client/retry.blood
+index dba00d2..da4eb66 100644
+--- a/pkg/http/client/retry.blood
++++ b/pkg/http/client/retry.blood
+@@ -361,6 +361,7 @@ priv fn client_execute_with_retry_until(
+     let rng: std.rand.Rng = std.rand.seeded(seed)
+     let can_retry: bool = client_retry_permitted(req, retry_non_idempotent)
+     loop {
++        client_fetch_check_cancel(req.method, req.url)?
+         let outcome = try client_execute_capped(req, abs_deadline_ns)
+         match move outcome {
+             .Ok(resp) => {
+@@ -411,6 +412,9 @@ priv fn client_execute_with_retry_until(
+ /// per-attempt copy without mutating `req`. Before every retry sleep, if `remaining == 0` or
+ /// `delay_ns >= remaining`, stops retrying immediately without sleeping and returns the last
+ /// response (or fails with the last error). Skips `Clock.sleep` when `delay_ns == 0`.
++///
++/// Once the enclosing task scope is cancelled, nothing more is sent and the call fails with
++/// `RequestError.Cancelled`.
+ pub fn execute_with_retry(
+     req: ClientRequest,
+     move config: RetryConfig,
+diff --git a/pkg/http/client_layers_tests.blood b/pkg/http/client_layers_tests.blood
+index d3be0e8..e205dec 100644
+--- a/pkg/http/client_layers_tests.blood
++++ b/pkg/http/client_layers_tests.blood
+@@ -265,6 +265,112 @@ test "Client.Retry does not sleep past deadline when close_body blocks" {
+     }
+ }
+ 
++priv shareable service WaitCutCtrl {
++    /// Waits until a sleep has begun, or [[WaitCutCtrl.finish]] was called.
++    fn wait_asleep();
++    /// Ends [[WaitCutCtrl.wait_asleep]] when nothing slept.
++    fn finish();
++    /// Lets the sleep return.
++    fn release();
++}
++
++/// `MwClock` that can hold a sleep until another task has cancelled the scope: a cancel in the middle
++/// of a wait, on virtual time. A `shareable` layer cannot keep the `CancelToken` itself.
++priv layer WaitCutClock(is_cut: bool): std.sys.Clock, WaitCutCtrl needs { MwClockCtl } {
++    let asleep: std.sync.WaitFlag = std.sync.WaitFlag.new()
++    let released: std.sync.WaitFlag = std.sync.WaitFlag.new()
++
++    fn now() -> u64 { MwClockCtl.now() }
++    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
++    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
++    fn sleep(d: std.time.Duration) {
++        if is_cut {
++            asleep.notify_all()
++            let _ = er_wait_flag_ms(released, 3000u64)
++        }
++        if d.ns > 0 { MwClockCtl.record_sleep(d.ns.to_u64()) }
++    }
++
++    fn wait_asleep() { let _ = er_wait_flag_ms(asleep, 3000u64) }
++    fn finish() { asleep.notify_all() }
++    fn release() { released.notify_all() }
++}
++
++@derive(Copy)
++priv enum RetryCall { Open, Batch, Helper }
++
++/// Sends a GET for `/busy` that may be retried once, and returns how it ended. A batch asks for `/ok`
++/// before it.
++priv fn retry_wait_send(call: RetryCall, base_ms: u64) -> Vec<str> needs { Client, std.sys.Clock } {
++    let req: ClientRequest = ClientRequest.get("https://example.test/busy")
++    let cfg: RetryConfig = RetryConfig.backoff(BackoffOptions { attempts: 2u64, base_ms, jitter: false })
++    match call {
++        .Open => provide { Client.Retry(move cfg) } { [ea_outcome(try Client.execute(req))] },
++        .Batch => provide { Client.Retry(move cfg) } {
++            ea_batch(ea_gets("https://example.test", ["/ok", "/busy"]).view_of(), 0u64)
++        },
++        .Helper => [ea_outcome(try execute_with_retry(req, move cfg))],
++    }
++}
++
++/// [[retry_wait_send]] in a scope that is cancelled as soon as [[WaitCutClock]] holds a sleep.
++priv fn retry_wait_cut(call: RetryCall, base_ms: u64) -> Vec<str>
++    needs { Client, WaitCutCtrl, std.sys.Clock, std.tasks.Tasks } {
++    scope {
++        let tok: std.tasks.CancelToken = std.tasks.scope_token()
++        let canceler = fork {
++            WaitCutCtrl.wait_asleep()
++            tok.cancel()
++            WaitCutCtrl.release()
++        }
++        let got: Vec<str> = retry_wait_send(call, base_ms)
++        WaitCutCtrl.finish()
++        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
++        got
++    }
++}
++
++/// A 3 s wait three ways: the backoff alone, and `Retry-After` over a short backoff, in seconds and as
++/// a date. [[WaitCutClock]] is at the epoch.
++priv fn retry_wait_cases() -> Vec<(u64, StubReply)> fails { InvalidHeader } {
++    [
++        (3_000u64, mw_reply_text(503u16, "busy")),
++        (1u64, mw_reply_header(503u16, "Retry-After", "3", "busy")?),
++        (1u64, mw_reply_header(503u16, "Retry-After", "Thu, 01 Jan 1970 00:00:03 GMT", "busy")?),
++    ]
++}
++
++test "nothing is sent again once the scope is cancelled during a retry wait" {
++    // A scope never reads as cancelled under the VM.
++    if std.perf.steps() != 0u64 { return }
++    for (base_ms, busy) in retry_wait_cases()? {
++        for call in [RetryCall.Open, RetryCall.Batch, RetryCall.Helper] {
++            for is_cut in [false, true] {
++                provide {
++                    std.tasks.Tasks = std.tasks.PoolTasks, Client.Stub(ClientStubConfig.empty()), MwClockCtlMem,
++                    WaitCutClock(is_cut), MwSeqCtlMem, MwSeqClient,
++                } {
++                    let is_batch: bool = call is .Batch
++                    if is_batch { MwSeqCtrl.push(mw_reply_text(200u16, "ok"), 0u64) }
++                    MwSeqCtrl.push(busy, 0u64)
++                    MwSeqCtrl.push(mw_reply_text(200u16, "late"), 0u64)
++
++                    let got: Vec<str> = retry_wait_cut(call, base_ms)
++
++                    // What came back before the cancel is kept.
++                    let last: str = if is_cut { "cancelled" } else { "200 late" }
++                    assert got == (if is_batch { ["200 ok", last] } else { [last] })
++                    let retries: u64 = if is_cut { 0u64 } else { 1u64 }
++                    assert ClientStubCtrl.request_count() == (if is_batch { 2u64 } else { 1u64 }) + retries
++                    assert ClientStubCtrl.open_body_count() == 0u64
++                    // The wait itself is unchanged.
++                    assert mw_u64s_eq(MwClockCtl.sleeps(), [schedule.secs(3u64)])
++                }
++            }
++        }
++    }
++}
++
+ test "Client.Cookies and Client.Bearer cross-origin redirect stacking preserves origin isolation" {
+     let jar: std.sync.Shared<std.sync.Mutex<CookieJar>> =
+         std.sync.Shared.new_mutex<CookieJar>(CookieJar.with_key(std.crypto.SipKey.from_bytes([3u8; 16])))
