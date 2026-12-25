@@ -592,7 +592,7 @@ test "undo P1-1 stock PERSIST zeroed headers are inert and the next commit repla
     }
 }
 
-test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and foreign tails fail closed" {
+test "undo P0-2 a super-journal footer and a corrupt or torn armed segment 2 fail closed" {
     provide { std.sys.MemFs } {
         let original = numbered_pages(12)?
         let damaged = original.clone()
@@ -626,12 +626,9 @@ test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and fo
         torn.push_bytes(base.view_of())
         let h3 = uj_header(1, 78, 12, 512, 512)
         torn.push_bytes(h3.view_range(0, 20))
-        let foreign = std.bytes.Bytes.new()
-        foreign.push_bytes(base.view_of())
-        foreign.push_bytes(b"garbage!garbage!garbage!garbage!")
         let cases: Vec<(std.bytes.Bytes, str)> = [
             (sj, "Unsupported"), (bare, "Unsupported"), (corrupt, "Corrupt"),
-            (torn, "Truncated"), (foreign, "Unsupported"),
+            (torn, "Truncated"),
         ]
         for c in cases {
             lp_seed("/db", damaged.view_of())?
@@ -651,6 +648,51 @@ test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and fo
         defer Pager.close(move p)
         restore_hot(mut p)?
         assert uj_same("/db", original.view_of())? && !lp_exists("/db-journal")?
+    }
+}
+
+test "undo a stock journal written over a longer one ends where SQLite's playback ends" {
+    provide { std.sys.MemFs } {
+        let original = numbered_pages(12)?
+        let damaged = original.clone()
+        for i in 512..1536 { damaged[i] = 0xee }
+        let listed: Vec<u64> = [2, 3]
+        let records = uj_records(original.view_of(), 512, listed.view_of(), 77)
+        // What an older transaction left: page 4 as it was then, under another nonce.
+        let stale = std.bytes.Bytes.new()
+        let old_page = std.bytes.Bytes.zeroed(512)
+        for i in 0..512 { old_page.set(i, 0x33) }
+        for _ in 0..4 {
+            let r = uj_record(4, old_page.view_of(), 55)
+            stale.push_bytes(r.view_of())
+        }
+        // The next sector boundary is 496 bytes into the tail. An old page can hold zeros there too.
+        let zeros = stale.clone()
+        for i in 496..504 { zeros.set(i, 0) }
+        for count in [2u32, UJ_COUNT_EOF] {
+            for tail in [stale.view_of(), zeros.view_of(), stale.view_range(0, 300), stale.view_range(0, 500)] {
+                let j = uj_header(count, 77, 12, 512, 512)
+                j.push_bytes(records.view_of())
+                j.push_bytes(tail)
+                // A cap of one entry reads through the journal instead of an index.
+                for cap in [32768u32, 1] {
+                    lp_seed("/db", damaged.view_of())?
+                    lp_seed("/db-journal", j.view_of())?
+                    let p = da_open_capped("/db", cap)?
+                    defer Pager.close(move p)
+                    assert lp_is(mut p, 2, 0, b"\x00\x00\x00\x02")? && lp_is(mut p, 4, 0, b"\x00\x00\x00\x04")?
+                    restore_hot(mut p)?
+                    assert uj_same("/db", original.view_of())? && !lp_exists("/db-journal")?
+                }
+            }
+        }
+        // A record the header counts was synced before it, so a bad one is damage.
+        let bad = uj_header(3, 77, 12, 512, 512)
+        bad.push_bytes(records.view_of())
+        bad.push_bytes(stale.view_of())
+        lp_seed("/db", damaged.view_of())?
+        lp_seed("/db-journal", bad.view_of())?
+        assert uj_refused("/db", "Corrupt") && uj_same("/db", damaged.view_of())?
     }
 }
 
