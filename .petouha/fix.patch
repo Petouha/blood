@@ -1,0 +1,70 @@
+diff --git a/pkg/bsqlite/dst_regress_tests.blood b/pkg/bsqlite/dst_regress_tests.blood
+index 2c26644..e7b18db 100644
+--- a/pkg/bsqlite/dst_regress_tests.blood
++++ b/pkg/bsqlite/dst_regress_tests.blood
+@@ -285,6 +285,29 @@ test "dst regress 1c: begin_generation resets handoff on sync_parent EIO and dra
+     }
+ }
+ 
++test "a WAL header cut after any byte is an empty log" {
++    provide { DrDisk } {
++        provide { std.sys.SimFs } {
++            {
++                let db = Database.open_writer("/db", "/")?
++                defer Database.close(move db)
++                let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(v INT); INSERT INTO t VALUES(10); PRAGMA wal_checkpoint(TRUNCATE)")?
++            }
++            let whole = h_wal_header(4096, 1, 2)
++            for cut in 0u64..WAL_HEADER_LEN {
++                let torn = Vec.filled<u8>(WAL_HEADER_LEN, 0u8)
++                for i in 0u64..cut { torn[i] = whole[i] }
++                let _ = try std.sys.Fs.remove("/db-shm")
++                std.sys.Fs.write("/db-wal", torn)?
++                let db = Database.open_writer("/db", "/")?
++                defer Database.close(move db)
++                let v = dr_int(mut db, "SELECT v FROM t")?
++                assert v == 10
++            }
++        }
++    }
++}
++
+ test "dst regress 2: guard_recover treats torn, zeroed, and multi-page zeroed WAL as empty" {
+     provide { DrDisk } {
+         provide { std.sys.SimFs } {
+diff --git a/pkg/bsqlite/storage/wal.blood b/pkg/bsqlite/storage/wal.blood
+index 6e2c8da..7597f69 100644
+--- a/pkg/bsqlite/storage/wal.blood
++++ b/pkg/bsqlite/storage/wal.blood
+@@ -609,13 +609,13 @@ pub fn bsqlite.internal.parse_wal_header(wal: [u8]) -> WalHeader fails { Error }
+     if wal.len < WAL_HEADER_LEN { fail Error.Truncated }
+     let magic: u32 = be32(wal, 0)?
+     if magic != WAL_MAGIC_NATIVE && magic != WAL_MAGIC_BIG { fail Error.InvalidHeader }
+-    let version: u32 = be32(wal, 4)?
+-    if version != WAL_VERSION { fail Error.Unsupported }
+     let raw_ps: u64 = be32(wal, 8)?.to_u64()
+     if !page_size_valid(raw_ps) { fail Error.InvalidHeader }
+     let big_endian: bool = magic == WAL_MAGIC_BIG
+     let (c1, c2) = wal_cksum(wal[0..24], 0, 0, big_endian)
+     if c1 != be32(wal, 24)? || c2 != be32(wal, 28)? { fail Error.Corrupt }
++    // After the checksum, like walIndexRecover: a torn header has no version to refuse.
++    if be32(wal, 4)? != WAL_VERSION { fail Error.Unsupported }
+     WalHeader {
+         page_size: raw_ps,
+         checkpoint_seq: be32(wal, 12)?,
+diff --git a/pkg/bsqlite/storage/wal_tests.blood b/pkg/bsqlite/storage/wal_tests.blood
+index a9a385a..d21e596 100644
+--- a/pkg/bsqlite/storage/wal_tests.blood
++++ b/pkg/bsqlite/storage/wal_tests.blood
+@@ -139,6 +139,11 @@ test "wal header rejects an unknown magic, an unsupported version and an invalid
+     assert try { let _ = parse_wal_header(magic.view_of())?; false } catch { e => e is .InvalidHeader }
+     let version = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
+     version.set(7, 0x19)
++    // The version counts only once the checksum proves the header was written whole.
++    assert try { let _ = parse_wal_header(version.view_of())?; false } catch { e => e is .Corrupt }
++    let (v1, v2) = wal_cksum(version.view_of()[0..24], 0, 0, false)
++    version.put_u32_le(24, v1.swap_bytes())
++    version.put_u32_le(28, v2.swap_bytes())
+     assert try { let _ = parse_wal_header(version.view_of())?; false } catch { e => e is .Unsupported }
+     let shaped = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
+     shaped.set(8, 0)
