@@ -1,0 +1,84 @@
+diff --git a/compiler/llvm/crash_trace_tests.blood b/compiler/llvm/crash_trace_tests.blood
+index 33cba62..94e9e99 100644
+--- a/compiler/llvm/crash_trace_tests.blood
++++ b/compiler/llvm/crash_trace_tests.blood
+@@ -1464,3 +1464,25 @@ int main(void) {
+         }
+     }
+ }
++
++test "a program that starts with 0, 1 or 2 closed does not get that number for its first file" {
++    provide { std.os.Libc } {
++        let dir = std.os.temp_dir("/tmp", "blood-std-fds")?
++        defer { let _ = (try std.os.remove_all(dir)).ok() }
++        let target: str = if std.os.linux() { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
++        shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
++        shard_test_write("$dir/main.c", "#include <fcntl.h>
++#include <unistd.h>
++int main(void) {
++    int fd = open(\"data\", O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    return write(1, \"out\", 3) == 3 && write(2, \"err\", 3) == 3 ? fd : 100;
++}
++")?
++        let run = crash_test_run("cd \"$$1\" && clang -Wno-override-module -O2 rt.ll main.c -o fds || exit 1
++for close in '<&-' '>&-' '2>&-' '<&- >&- 2>&-'; do
++    eval \"./fds $$close\" >out 2>err; code=$$?
++    [ $$code -gt 2 ] && [ $$code -lt 100 ] && [ ! -s data ] || echo \"first file got $$code after $$close\"
++done", dir)?
++        assert run.status is .Code { code: 0 } && run.stdout == ""
++    }
++}
+diff --git a/compiler/llvm/llvm_crash_unwind.blood b/compiler/llvm/llvm_crash_unwind.blood
+index aa8692e..b784590 100644
+--- a/compiler/llvm/llvm_crash_unwind.blood
++++ b/compiler/llvm/llvm_crash_unwind.blood
+@@ -162,6 +162,10 @@ priv const CRASH_DECL_RTL_CAPTURE_STACK_BACK_TRACE: str = base_c_decl_for("RtlCa
+ priv const CRASH_DECL_SET_UNHANDLED_EXCEPTION_FILTER: str = base_c_decl_for("SetUnhandledExceptionFilter", PtrWidth.B64)
+ priv const CRASH_DECL_SET_THREAD_STACK_GUARANTEE: str = base_c_decl_for("SetThreadStackGuarantee", PtrWidth.B64)
+ priv const CRASH_DECL_GETENV: str = base_c_decl_for("getenv", .B64)
++priv const CRASH_DECL_FCNTL: str = base_c_decl_for("fcntl", .B64)
++priv const CRASH_DECL_FCNTL_NONLAZY: str = base_c_decl_nonlazy("fcntl")
++priv const CRASH_DECL_OPEN: str = base_c_decl_for("open", .B64)
++priv const CRASH_DECL_OPEN_NONLAZY: str = base_c_decl_nonlazy("open")
+ priv const CRASH_DECL_FREE_LIBRARY: str = base_c_decl_for("FreeLibrary", .B64)
+ priv const CRASH_DECL_RTL_LOOKUP_FUNCTION_ENTRY: str = base_c_decl_for("RtlLookupFunctionEntry", .B64)
+ priv const CRASH_DECL_LOAD_LIBRARY_EX_A: str = base_c_decl_for("LoadLibraryExA", .B64)
+@@ -185,6 +189,9 @@ priv fn push_crash_globals(mut out: str, target: LlvmTarget, globals: CrashGloba
+             let aux = if nonlazy { CRASH_DECL_GETAUXVAL_NONLAZY } else { CRASH_DECL_GETAUXVAL }
+             ensure_rt_decl(mut out, "@getauxval", aux)
+         }
++        ensure_rt_decl(mut out, "@fcntl", if nonlazy { CRASH_DECL_FCNTL_NONLAZY } else { CRASH_DECL_FCNTL })
++        ensure_rt_decl(mut out, "@open", if nonlazy { CRASH_DECL_OPEN_NONLAZY } else { CRASH_DECL_OPEN })
++        push_cstr_global(mut out, "@.std_null", "/dev/null")
+         let key_ty: str = if is_darwin { "i64" } else { "i32" }
+         let key_al: u64 = if is_darwin { 8 } else { 4 }
+         let nonlazy_attr = if nonlazy { NONLAZYBIND_ATTR } else { "" }
+@@ -261,12 +268,28 @@ priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layo
+     ])
+ }
+ 
++/// Opens `/dev/null` on each of the descriptors 0 to 2 that is closed when the program starts, as Rust
++/// and Go do. Otherwise the first file or socket it opens gets the number, and what the program prints
++/// lands in that file (`F_GETFD` is 1 and `O_RDWR` is 2 on Linux and Darwin).
++priv fn push_open_std_fds(mut out: str) {
++    out.push("  br label %std_0\n")
++    for fd in 0u64..3 {
++        push_ir_lines(mut out, [
++            "std_$fd:\n  %std_fl_$fd = call i32 (i32, i32, ...) @fcntl(i32 $fd, i32 1)",
++            "  %std_no_$fd = icmp eq i32 %std_fl_$fd, -1\n  br i1 %std_no_$fd, label %std_open_$fd, label %std_${fd + 1}",
++            "std_open_$fd:\n  %std_fd_$fd = call i32 (ptr, i32, ...) @open(ptr nonnull @.std_null, i32 2)\n  br label %std_${fd + 1}",
++        ])
++    }
++    out.push("std_3:\n")
++}
++
+ priv fn push_crash_init(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, library: bool) {
+     out.push("define ${link}void @__blood_rt_init() cold noinline #0 {\nentry:\n")
+     if library { out.push("  ret void\n}\n\n"); return }
+     assert_valid_posix_crash_layout(layout)
+     // Keep static allocas in `entry:` so Apple Clang AArch64 preserves 16-byte SP alignment under inline-asm probing.
+     out.push("  %sa = alloca [${layout.sa_size} x i8], align 8\n")
++    push_open_std_fds(mut out)
+     // Share the explicit opt-out path: software traps must omit addresses too.
+     if target_is_darwin(target) {
+         out.push("  %privileged = call i32 @issetugid()\n  %secure = icmp ne i32 %privileged, 0\n")
