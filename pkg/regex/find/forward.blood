@@ -667,6 +667,7 @@ priv fn bytes_search_slow_with(
             live.set(count, LiveStart { state: init, lo: at })
             count += 1
         }
+        let mid = at + 1
         at += step.width
         let kept: u64 = 0
         for i in 0..count {
@@ -681,6 +682,9 @@ priv fn bytes_search_slow_with(
                 // Later starts can no longer win. Keep this one to extend it greedily.
                 break
             }
+        }
+        if hit is .None && accepts_interior_byte(m, step.width) {
+            hit = .Some(Span { lo: mid, hi: mid })
         }
         count = kept
         if count == 0 && (m.anchored || hit is .Some) { return hit }
