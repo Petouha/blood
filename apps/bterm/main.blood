@@ -8,6 +8,7 @@ namespace bterm
 priv const dm_FONT_SIZE_PT: f32 = 13.0
 priv const dm_EVENT_BUF_CAP: u64 = 32u64
 priv const dm_IME_BUF_CAP: u64 = 1024u64
+priv const dm_IME_READ_RETRIES: u64 = 3u64
 priv const dm_MAX_REMOTE_POLL_READS: u64 = 64u64
 priv const dm_LOCAL_RX_CAP: u64 = 65_536u64
 priv const dm_POLL_BUDGET_NS: u64 = 4_000_000u64
@@ -319,6 +320,28 @@ priv fn dm_read_ime(sh: ui.Window, kind: u32, mut scratch: buf<u8>) -> str needs
         if kind == ui.engine.EV_PREEDIT { sh.ime_preedit(mut dst) } else { sh.ime_commit(mut dst) }
     }
     if got == 0u64 {
+        return ""
+    }
+    if got > dm_IME_BUF_CAP {
+        let capacity: u64 = got
+        for _ in 0u64..dm_IME_READ_RETRIES {
+            // Matches the INT32_MAX per-payload cap enforced by `pkg/ui/ui_ime.h`.
+            if capacity > std.i32.MAX.to_u64() { return "" }
+            let next_capacity: u64 = provide { std.mem.Arena } {
+                let big: [u8] = std.slice.new<u8>(capacity, 0u8)
+                let needed: u64 = if kind == ui.engine.EV_PREEDIT {
+                    sh.ime_preedit(mut big)
+                } else {
+                    sh.ime_commit(mut big)
+                }
+                if needed == 0u64 { return "" }
+                if needed <= capacity {
+                    return std.text.from_utf8_lossy(big[0u64..needed])
+                }
+                needed
+            }
+            capacity = next_capacity
+        }
         return ""
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(got)
