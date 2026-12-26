@@ -589,11 +589,12 @@ priv fn arm_arch_feature(base: str) -> str {
 }
 
 /// Maps a disabled lowercase AArch64 `+no<ext>` modifier to its LLVM target-feature token(s),
-/// expanding driver shorthands (`crypto` -> aes/sha2/sha3/sm4 and `sve2-{aes,bitperm,sha3,sm4}`
-/// -> both `sve-*` and `sve2-*`) so LLVM backends clear the full feature set Clang clears.
+/// expanding driver shorthands (`crypto`/`aes`/`sha2` -> aes/sha2/sha3/sm4, matching
+/// [[arm_apply_feature]]'s fail-closed `.ArchSpec` rule, and `sve2-{aes,bitperm,sha3,sm4}` ->
+/// both `sve-*` and `sve2-*`) so LLVM backends clear the full feature set Clang clears.
 priv fn arm_disable_arch_ext(feat: str) -> str {
     match feat {
-        "crypto" => "-crypto,-aes,-sha2,-sha3,-sm4"
+        "crypto" | "aes" | "sha2" => "-crypto,-aes,-sha2,-sha3,-sm4"
         "sve2-aes" => "-sve-aes,-sve2-aes"
         "sve2-bitperm" => "-sve-bitperm,-sve2-bitperm"
         "sve2-sha3" => "-sve-sha3,-sve2-sha3"
@@ -1058,8 +1059,10 @@ priv fn arm_apply_crypto_entry(mut st: ArmCryptoEval, raw_feat: str, toggle: Fea
             st.sha3 = .Disabled
         }
         "sha512" => st.sha512 = on
-        // FeatureSHA3 implies FeatureSHA2 (and NEON/FP) in LLVM ClearImpliedBits; `aes` stays separate.
+        // FeatureSHA3 implies FeatureSHA2 (and NEON/FP) in LLVM ClearImpliedBits; `aes` stays
+        // separate for LLVM target-features, while `.ArchSpec` `+noaes` also clears `sha2`.
         "fp-armv8" | "neon" | "sha2" => if !on { st.sha3 = .Disabled }
+        "aes" => if !on && source is .ArchSpec { st.sha3 = .Disabled }
         "crypto" => {
             if on {
                 st.pmull = true
