@@ -1,6 +1,7 @@
 name: petouha-ci
 # Scratch builds for this fork only: runs .petouha/run.sh with the released compiler.
 on:
+  workflow_dispatch:
   push:
     branches: ['petouha-ci/**']
 permissions:
