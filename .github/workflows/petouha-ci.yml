@@ -1,0 +1,57 @@
+name: petouha-ci
+# Scratch builds for this fork only: runs .petouha/run.sh with the released compiler.
+on:
+  push:
+    branches: ['petouha-ci/**']
+permissions:
+  contents: read
+concurrency:
+  group: petouha-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [pr-counted, pr-nocount, pr-own-tests, ours-counted, ours-nocount]
+    env:
+      PHASE: ${{ matrix.phase }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Clang 23
+        run: |
+          set -eu
+          sudo install -d /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/llvm.asc >/dev/null
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-23 lld-23 llvm-23 >/dev/null
+          clang-23 --version | head -1
+      - name: Blood 0.0.23
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/tc" && cd "$RUNNER_TEMP/tc"
+          gh release download v0.0.23 -R anomalyco/blood -p blood-0.0.23-linux-x86_64.tar.gz -p SHA256SUMS.txt
+          sha256sum -c --ignore-missing SHA256SUMS.txt
+          tar xzf blood-0.0.23-linux-x86_64.tar.gz
+          echo "$RUNNER_TEMP/tc" >> "$GITHUB_PATH"
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/lib/llvm-23/bin/clang" >> "$GITHUB_ENV"
+      - name: Run
+        run: bash .petouha/run.sh 2>&1 | tee "$RUNNER_TEMP/run.log"
+        shell: bash -eo pipefail {0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.phase }}
+          path: |
+            ${{ runner.temp }}/run.log
+            out/
+          if-no-files-found: ignore
+          retention-days: 5
