@@ -58,8 +58,11 @@ test "shell_linux.c names every key and modifier the wire's way, so the one deco
         for row in [
             "case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 9;", "case XKB_KEY_Return: case XKB_KEY_KP_Enter: return 13;",
             "case XKB_KEY_Escape: return 27;", "case XKB_KEY_BackSpace: return 127;", "case XKB_KEY_space: return 32;",
-            "case XKB_KEY_Up: return 0xF700;", "case XKB_KEY_Down: return 0xF701;", "case XKB_KEY_Left: return 0xF702;",
-            "case XKB_KEY_Right: return 0xF703;",
+            "case XKB_KEY_Up: case XKB_KEY_KP_Up: return UI_KEY_UP;",
+            "case XKB_KEY_Down: case XKB_KEY_KP_Down: return UI_KEY_DOWN;",
+            "case XKB_KEY_Left: case XKB_KEY_KP_Left: return UI_KEY_LEFT;",
+            "case XKB_KEY_Right: case XKB_KEY_KP_Right: return UI_KEY_RIGHT;",
+            "case XKB_KEY_Insert: case XKB_KEY_KP_Insert: return UI_KEY_INSERT;",
             "case XKB_KEY_Delete: case XKB_KEY_KP_Delete: return 0xF728;",
             "case XKB_KEY_Home: case XKB_KEY_KP_Home: return 0xF729;",
             "case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;",
@@ -4752,6 +4755,22 @@ int main(void) {
     refused(buf, un, (uint32_t)un);
     refused(us, un / 2u, (uint32_t)(un / 2u));
     refused("not a keymap", 12u, 12u);
+
+    // Insert and keypad Insert/arrows map to UI_KEY_*; digits and Begin stay unmapped.
+    assert(named_key_code(XKB_KEY_Insert) == UI_KEY_INSERT);
+    assert(named_key_code(XKB_KEY_KP_Insert) == UI_KEY_INSERT);
+    assert(named_key_code(XKB_KEY_Up) == UI_KEY_UP);
+    assert(named_key_code(XKB_KEY_KP_Up) == UI_KEY_UP);
+    assert(named_key_code(XKB_KEY_Down) == UI_KEY_DOWN);
+    assert(named_key_code(XKB_KEY_KP_Down) == UI_KEY_DOWN);
+    assert(named_key_code(XKB_KEY_Left) == UI_KEY_LEFT);
+    assert(named_key_code(XKB_KEY_KP_Left) == UI_KEY_LEFT);
+    assert(named_key_code(XKB_KEY_Right) == UI_KEY_RIGHT);
+    assert(named_key_code(XKB_KEY_KP_Right) == UI_KEY_RIGHT);
+    assert(named_key_code(XKB_KEY_KP_0) == 0);
+    assert(named_key_code(XKB_KEY_KP_8) == 0);
+    assert(named_key_code(XKB_KEY_KP_Begin) == 0);
+    assert(named_key_code(XKB_KEY_a) == 0);
 
     free(buf);
     free(us);
