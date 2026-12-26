@@ -1,0 +1,68 @@
+diff --git a/apps/bbat/bbat_cli_render_tests.blood b/apps/bbat/bbat_cli_render_tests.blood
+index e43474da..da25a2ed 100644
+--- a/apps/bbat/bbat_cli_render_tests.blood
++++ b/apps/bbat/bbat_cli_render_tests.blood
+@@ -1022,17 +1022,24 @@ test "first-line heuristics recognize XML, HTML, diffs and JSON" {
+     assert bt_lang_head("stdin", "plain words") == Lang.Plaintext
+ }
+ 
+-test "is_binary_chunk sees a NUL only inside the 8 KiB probe and any UTF-16 BOM" {
++test "is_binary_chunk sees a NUL only inside the 1 KiB probe, magic numbers and any UTF-16 BOM" {
+     let tiny: Vec<u8> = [0x61u8, 0x00u8, 0x62u8]
+     assert is_binary_chunk(tiny.view_of())
+     let at_zero: Vec<u8> = bt_ascii_nul_at(0u64)
+-    let at_last: Vec<u8> = bt_ascii_nul_at(8191u64)
+-    let at_probe: Vec<u8> = bt_ascii_nul_at(8192u64)
+-    let at_tail: Vec<u8> = bt_ascii_nul_at(8999u64)
++    let at_last: Vec<u8> = bt_ascii_nul_at(1023u64)
++    let at_probe: Vec<u8> = bt_ascii_nul_at(1024u64)
++    let at_tail: Vec<u8> = bt_ascii_nul_at(8191u64)
+     assert is_binary_chunk(at_zero.view_of())
+     assert is_binary_chunk(at_last.view_of())
+     assert !is_binary_chunk(at_probe.view_of())
+     assert !is_binary_chunk(at_tail.view_of())
++    // The probe goes past the first line.
++    assert is_binary_chunk(b"a\n\0")
++    // Known by their first bytes, even with no NUL in the probe.
++    assert is_binary_chunk(b"\x89PNG") && is_binary_chunk(b"%PDF-1.4\n")
++    assert is_binary_chunk(b"PK\x03\x04a") && is_binary_chunk(b"PK\x05\x06a") && is_binary_chunk(b"PK\x07\x08a")
++    assert !is_binary_chunk(b"PK\x03\x03a")
++    assert !is_binary_chunk(b"\xEF\xBB\xBFa\0b\n")
+     let bom_le: Vec<u8> = [0xFFu8, 0xFEu8, 0x61u8]
+     let bom_be: Vec<u8> = [0xFEu8, 0xFFu8]
+     assert is_binary_chunk(bom_le.view_of())
+diff --git a/apps/bbat/detect.blood b/apps/bbat/detect.blood
+index 6997c110..98d405e8 100644
+--- a/apps/bbat/detect.blood
++++ b/apps/bbat/detect.blood
+@@ -256,10 +256,15 @@ pub fn is_utf16_bom(chunk: [u8]) -> bool {
+     (chunk[0] == 0xFF && chunk[1] == 0xFE) || (chunk[0] == 0xFE && chunk[1] == 0xFF)
+ }
+ 
+-/// `true` when the binary probe window of `chunk` holds a NUL byte (SIMD `find_byte`) or the chunk
+-/// starts with a UTF-16 BOM — exactly the test `bat 0.26.1` applies to a file head.
++/// `true` when a file head is binary, by the rules of `bat 0.27.0`: a NUL byte in the first 1 KiB,
++/// or the magic number of a PNG, PDF or ZIP file. A UTF-8 BOM makes it text. Unlike `bat`, a
++/// UTF-16 BOM makes it binary, because `bbat` does not decode UTF-16.
+ pub fn is_binary_chunk(chunk: [u8]) -> bool {
+     if is_utf16_bom(chunk) { return true }
++    if std.bytes.starts_with(chunk, b"\xEF\xBB\xBF") { return false }
++    if std.bytes.starts_with(chunk, b"\x89PNG") || std.bytes.starts_with(chunk, b"%PDF")
++        || std.bytes.starts_with(chunk, b"PK\x03\x04") || std.bytes.starts_with(chunk, b"PK\x05\x06")
++        || std.bytes.starts_with(chunk, b"PK\x07\x08") { return true }
+     let probe_len: u64 = if chunk.len() < BINARY_PROBE_LEN { chunk.len() } else { BINARY_PROBE_LEN }
+     std.bytes.find_byte(chunk, 0, probe_len, 0u8) < probe_len
+ }
+diff --git a/apps/bbat/types.blood b/apps/bbat/types.blood
+index e207ebb8..6860cf85 100644
+--- a/apps/bbat/types.blood
++++ b/apps/bbat/types.blood
+@@ -1,7 +1,7 @@
+ namespace bbat
+ 
+ pub const IO_BUF_CAP: u64 = 262_144
+-pub const BINARY_PROBE_LEN: u64 = 8_192
++pub const BINARY_PROBE_LEN: u64 = 1_024
+ pub const MAX_TABS: u64 = 1_024
+ pub const MAX_TERMINAL_WIDTH: u64 = 65_535
+ 
